@@ -39,6 +39,9 @@ V = TypeVar("V")
 
 logger = logging.getLogger(__name__)
 
+# Safe path MTU for DTLS datagrams (RFC 8261 section 5).
+DTLS_MAX_DATAGRAM_LENGTH = 1200
+
 # Mapping of supported `RTCDtlsFingerprint` algorithms to the
 # corresponding argument for `x509.Certificate.fingerprint`.
 X509_DIGEST_ALGORITHMS = {
@@ -103,6 +106,19 @@ def certificate_digest(certificate: x509.Certificate, algorithm: str) -> str:
     return ":".join(hexstring[x : x + 2] for x in range(0, len(hexstring), 2))
 
 
+def dtls_record_length(data: bytes, pos: int) -> int:
+    """Return the length of an OpenSSL-generated DTLS record, including its header."""
+    first_byte = data[pos]
+    if first_byte & 0xE0 != 0x20:
+        header_length = 13  # DTLSPlaintext and DTLS 1.2.
+    elif first_byte & 0x14 == 0x04:
+        header_length = 5 if first_byte & 0x08 else 4  # DTLS 1.3 with length.
+    else:
+        return len(data) - pos  # An implicit length ends at the datagram boundary.
+    length = int.from_bytes(data[pos + header_length - 2 : pos + header_length], "big")
+    return header_length + length
+
+
 def generate_certificate(key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
     name = x509.Name(
         [
@@ -123,6 +139,21 @@ def generate_certificate(key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
         .not_valid_after(now + datetime.timedelta(days=30))
     )
     return builder.sign(key, hashes.SHA256(), default_backend())
+
+
+def pack_dtls_records(data: bytes) -> list[bytes]:
+    """Pack a DTLS flight into datagrams without splitting records."""
+    datagrams: list[bytes] = []
+    start = pos = 0
+    while pos < len(data):
+        end = pos + dtls_record_length(data, pos)
+        if end - start > DTLS_MAX_DATAGRAM_LENGTH and pos > start:
+            datagrams.append(data[start:pos])
+            start = pos
+        pos = end
+    if start < len(data):
+        datagrams.append(data[start:])
+    return datagrams
 
 
 class State(enum.Enum):
@@ -195,7 +226,7 @@ class RTCCertificate:
         self, srtp_profiles: list[SRTPProtectionProfile]
     ) -> SSL.Context:
         ctx = SSL.Context(SSL.DTLS_METHOD)
-        ctx.set_options(SSL.OP_NO_TICKET)
+        ctx.set_options(SSL.OP_NO_QUERY_MTU | SSL.OP_NO_TICKET)
         ctx.set_verify(
             SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT, lambda *args: True
         )
@@ -382,6 +413,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         self._stats_id = "transport_" + str(id(self))
         self._task: Optional[asyncio.Future[None]] = None
         self._transport = transport
+        self.__handshake_done = False
 
         # counters
         self.__rx_bytes = 0
@@ -537,6 +569,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
                 srtp_profiles=self._srtp_profiles
             )
         )
+        self._ssl.set_ciphertext_mtu(DTLS_MAX_DATAGRAM_LENGTH)
         if self._role == "server":
             self._ssl.set_accept_state()
         else:
@@ -639,10 +672,12 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
             await receiver._handle_rtp_packet(packet, arrival_time_ms=arrival_time_ms)
 
     async def _recv_next(self) -> None:
-        # get timeout
+        # DTLS 1.3 can retransmit the last flight after the local handshake.
         timeout = None
-        if not self.encrypted:
+        if not self.__handshake_done:
             timeout = self._ssl.DTLSv1_get_timeout()
+            if timeout is None and self.encrypted:
+                self.__handshake_done = True
 
         # receive next datagram
         if timeout is not None:
@@ -755,13 +790,15 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         """
         Flush outgoing data which OpenSSL put in our BIO to the transport.
         """
+        data = bytearray()
         try:
-            data = self._ssl.bio_read(1500)
+            while True:
+                data.extend(self._ssl.bio_read(1500))
         except SSL.Error:
-            data = b""
-        if data:
-            await self.transport._send(data)
-            self.__tx_bytes += len(data)
+            pass
+        for datagram in pack_dtls_records(bytes(data)):
+            await self.transport._send(datagram)
+            self.__tx_bytes += len(datagram)
             self.__tx_packets += 1
 
     def __log_debug(self, msg: str, *args: object) -> None:
