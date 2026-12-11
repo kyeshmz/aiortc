@@ -7,3 +7,4 @@ recursive-include examples *.html *.js *.py *.rst *.wav
 recursive-include requirements *.txt
 recursive-include scripts *.json *.py
 recursive-include tests *.bin *.py
+prune tests/tear
