@@ -29,7 +29,9 @@ class JitterBuffer:
     def capacity(self) -> int:
         return self._capacity
 
-    def add(self, packet: RtpPacket) -> tuple[bool, Optional[JitterFrame]]:
+    def add(
+        self, packet: RtpPacket, *, retransmitted: bool = False
+    ) -> tuple[bool, Optional[JitterFrame]]:
         pli_flag = False
         if self._origin is None:
             self._origin = packet.sequence_number
@@ -40,7 +42,8 @@ class JitterBuffer:
             misorder = uint16_add(self._origin, -packet.sequence_number)
 
         if misorder < delta:
-            if misorder >= MAX_MISORDER:
+            # Stale RTX does not indicate a restart of the media stream.
+            if misorder >= MAX_MISORDER and not retransmitted:
                 self.remove(self.capacity)
                 self._origin = packet.sequence_number
                 delta = misorder = 0
@@ -60,44 +63,58 @@ class JitterBuffer:
         pos = packet.sequence_number % self._capacity
         self._packets[pos] = packet
 
-        return pli_flag, self._remove_frame(packet.sequence_number)
+        return pli_flag, self._remove_frame()
 
-    def _remove_frame(self, sequence_number: int) -> Optional[JitterFrame]:
-        frame = None
-        frames = 0
-        packets: list[RtpPacket] = []
-        remove = 0
+    def add_frames(
+        self, packet: RtpPacket, *, retransmitted: bool = False
+    ) -> tuple[bool, list[JitterFrame]]:
+        """
+        Add a packet and release any video frames it unblocks in sequence order.
+        Audio still releases at most one frame per packet.
+        """
+        pli_flag, frame = self.add(packet, retransmitted=retransmitted)
+        if frame is None:
+            return pli_flag, []
+
+        frames = [frame]
+        if self._is_video:
+            while (frame := self._remove_frame()) is not None:
+                frames.append(frame)
+        return pli_flag, frames
+
+    def _remove_frame(self) -> Optional[JitterFrame]:
+        prefetch = max(self._prefetch, 1)
+        ends: list[int] = []
         timestamp = None
 
         for count in range(self.capacity):
             pos = (self._origin + count) % self._capacity
             packet = self._packets[pos]
-            if packet is None:
+            if packet is None or len(ends) >= prefetch:
                 break
-            if timestamp is None:
-                timestamp = packet.timestamp
-            elif packet.timestamp != timestamp:
-                # we now have a complete frame, only store the first one
-                if frame is None:
-                    frame = JitterFrame(
-                        data=b"".join([x._data for x in packets]),  # type: ignore
-                        timestamp=timestamp,
-                    )
-                    remove = count
 
-                # check we have prefetched enough
-                frames += 1
-                if frames >= self._prefetch:
-                    self.remove(remove)
-                    return frame
+            if timestamp is not None and packet.timestamp != timestamp:
+                # Also accept video senders that do not set the marker bit.
+                ends.append(count)
 
-                # start a new frame
-                packets = []
+            if self._is_video and packet.marker:
+                # A video marker ends a frame; audio markers start talkspurts.
+                ends.append(count + 1)
+                timestamp = None
+            else:
                 timestamp = packet.timestamp
 
-            packets.append(packet)
-
-        return None
+        if len(ends) < prefetch:
+            return None
+        packets = [
+            self._packets[(self._origin + i) % self._capacity] for i in range(ends[0])
+        ]
+        frame = JitterFrame(
+            data=b"".join([x._data for x in packets]),  # type: ignore
+            timestamp=packets[0].timestamp,
+        )
+        self.remove(ends[0])
+        return frame
 
     def remove(self, count: int) -> None:
         assert count <= self._capacity

@@ -17,7 +17,7 @@ not contain these changes.
    python -m venv .venv
    . .venv/bin/activate
    python -m pip install --upgrade pip
-   python -m pip install 'git+https://github.com/kyeshmz/aiortc.git@feat/h265'
+   python -m pip install 'git+https://github.com/kyeshmz/aiortc.git@main'
 
 The project requires Python 3.11 or later and PyAV 14 through 19. Your PyAV build
 must include the ``libx265`` encoder and the ``hevc`` decoder. The FFmpeg
@@ -73,10 +73,12 @@ Use ``MediaPlayer`` with ``decode=False`` to send an existing HEVC stream:
    sender = pc.addTrack(player.video)
 
 Apply the HEVC codec preferences to this sender's transceiver as shown above.
-The HEVC packetizer converts MP4 length-prefixed packets to Annex B with
-FFmpeg's ``hevc_mp4toannexb`` bitstream filter. MPEG-TS Annex-B packets also
-work. A bare ``av.Packet`` without a stream must already contain an Annex-B
-access unit and have a presentation timestamp and time base.
+``MediaPlayer`` converts MP4 length-prefixed packets to Annex B with FFmpeg's
+``hevc_mp4toannexb`` bitstream filter and also accepts MPEG-TS Annex-B input.
+Its HEVC packets are independent of the input stream so a buffered relay can
+send them after the file closes. A bare ``av.Packet`` without a stream must
+already contain an Annex-B access unit and have a presentation timestamp and
+time base.
 
 Compressed input must already match the negotiated Main profile, main tier,
 and level. Use progressive 8-bit 4:2:0 video without B-frames. Provide the
@@ -99,10 +101,11 @@ The advertised format has these parameters:
    profile-id=1;tier-flag=0;level-id=93;tx-mode=SRST;sprop-max-don-diff=0
 
 An absent profile, tier, level, or transmission mode uses the RFC 7798 default.
-The answer selects the lower level advertised by the peers. The encoder enforces
-that level's dimensions, sample rate at 30 fps, and bitrate ceiling. Main profile
-level 3.1 supports 1280 by 720 at 30 fps. Supply even frame dimensions of at
-least 16 by 16. The encoder converts input frames to 8-bit ``yuv420p``.
+The answer selects the lower level advertised by the peers. The encoder checks
+the coded dimensions including padding, the sample rate at 30 fps, and the
+bitrate ceiling for that level. Main profile level 3.1 supports 1280 by 720 at
+30 fps. Supply even frame dimensions of at least 16 by 16 and a source at
+30 fps or lower. The encoder converts input frames to 8-bit ``yuv420p``.
 
 Raw-frame encoding uses a target bitrate of 1 Mbps, clamped to 500 kbps through
 3 Mbps. A lower negotiated level can impose a lower ceiling. A bitrate change
@@ -117,14 +120,15 @@ This implementation intentionally rejects formats outside its supported subset:
 * Nondefault profile compatibility or interoperability constraint parameters.
   The supported explicit values are ``40000000`` and ``b00000000000``.
 * MRST, MRMT, positive decoding-order-number differences, and multilayer NALs.
-* Out-of-band SDP parameter sets, sub-layer selection, and asymmetric level
-  parameters.
-* Other unimplemented fmtp extensions and PACI RTP packets.
+* Sub-layer selection and asymmetric level parameters.
+* PACI RTP packets.
 
-Parameter sets travel in-band. The implementation does not claim complete
-support for every optional RFC 7798 format or the evolving WebRTC HEVC profile.
-Browser codec availability depends on the browser, platform, hardware, and
-policy. aiortc-to-aiortc tests do not establish browser or hardware interoperability.
+Unrecognized fmtp parameters and SDP parameter-set hints are ignored. Send
+parameter sets in-band. The implementation supports the subset above of RFC 7798
+and the evolving WebRTC HEVC profile.
+Software interoperability has been verified with GStreamer ``webrtcbin`` over
+WebRTC and with FFmpeg over plain RTP. Browser HEVC availability depends on the
+browser, platform, hardware, and policy.
 
 Run the HEVC tests
 ------------------
@@ -139,8 +143,10 @@ From a source checkout with the development dependencies installed, run:
 These tests cover malformed RTP payloads, payload size limits, Annex-B
 reconstruction, codec roundtrips, keyframes, bitrate and resolution changes,
 SDP rejection and level negotiation, and decoded video over H.265-only peer
-connections. They also send compressed MP4 and MPEG-TS video through
-``MediaPlayer(decode=False)`` without invoking the raw-frame encoder.
+connections. They verify recovery of a lost RTP fragment through RTX, an RTCP
+keyframe request, and delivery of the final picture. They also relay complete
+compressed MP4 and MPEG-TS clips from ``MediaPlayer(decode=False)`` to two
+receivers without invoking the raw-frame encoder.
 
 Protocol references
 -------------------

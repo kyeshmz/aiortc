@@ -33,6 +33,7 @@ jobs:
 
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     env:
       PYTHONPATH: ${{ github.workspace }}/src
       COVERAGE_FILE: .coverage.${{ matrix.python }}

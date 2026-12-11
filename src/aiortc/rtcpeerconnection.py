@@ -88,16 +88,22 @@ def find_common_codecs(
     local_codecs: list[RTCRtpCodecParameters],
     remote_codecs: list[RTCRtpCodecParameters],
 ) -> list[RTCRtpCodecParameters]:
-    common = []
     common_base: dict[int, RTCRtpCodecParameters] = {}
+    rtx_by_base: dict[int, list[RTCRtpCodecParameters]] = {}
     for c in remote_codecs:
-        # for RTX, check we accepted the base codec
+        # With RTP/RTCP mux, dynamic assignments below 64 can also be used
+        # (RFC 5761, section 4).
+        if (
+            c.payloadType not in range(64)
+            and c.payloadType not in rtp.DYNAMIC_PAYLOAD_TYPES
+        ):
+            continue
+
+        # Associate RTX after all the base codecs have been matched.
         if is_rtx(c):
             apt = c.parameters.get("apt")
-            if isinstance(apt, int) and apt in common_base:
-                base = common_base[apt]
-                if c.clockRate == base.clockRate:
-                    common.append(copy.deepcopy(c))
+            if isinstance(apt, int):
+                rtx_by_base.setdefault(apt, []).append(c)
             continue
 
         # handle other codecs
@@ -108,14 +114,19 @@ def find_common_codecs(
                     codec.parameters = negotiate_h265_parameters(
                         codec.parameters, c.parameters
                     )
-                if c.payloadType in rtp.DYNAMIC_PAYLOAD_TYPES:
-                    codec.payloadType = c.payloadType
+                codec.payloadType = c.payloadType
                 codec.rtcpFeedback = list(
                     filter(lambda x: x in c.rtcpFeedback, codec.rtcpFeedback)
                 )
-                common.append(codec)
                 common_base[codec.payloadType] = codec
                 break
+
+    common = []
+    for payload_type, codec in common_base.items():
+        common.append(codec)
+        for rtx_codec in rtx_by_base.get(payload_type, []):
+            if rtx_codec.clockRate == codec.clockRate:
+                common.append(copy.deepcopy(rtx_codec))
     return common
 
 
@@ -234,20 +245,26 @@ def create_media_description_for_sctp(
 
 
 def create_media_description_for_transceiver(
-    transceiver: RTCRtpTransceiver, cname: str, direction: str, mid: str
+    transceiver: RTCRtpTransceiver,
+    *,
+    cname: str,
+    codecs: list[RTCRtpCodecParameters],
+    direction: str,
+    header_extensions: list[RTCRtpHeaderExtensionParameters],
+    mid: str,
 ) -> sdp.MediaDescription:
     media = sdp.MediaDescription(
         kind=transceiver.kind,
         port=DISCARD_PORT,
         profile="UDP/TLS/RTP/SAVPF",
-        fmt=[c.payloadType for c in transceiver._codecs],
+        fmt=[c.payloadType for c in codecs],
     )
     media.direction = direction
     media.msid = f"{transceiver.sender._stream_id} {transceiver.sender._track_id}"
 
     media.rtp = RTCRtpParameters(
-        codecs=transceiver._codecs,
-        headerExtensions=transceiver._headerExtensions,
+        codecs=codecs,
+        headerExtensions=header_extensions,
         muxId=mid,
     )
     media.rtcp_host = DISCARD_HOST
@@ -587,11 +604,23 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         for remote_m in self.__remoteDescription().media:
             if remote_m.kind in ["audio", "video"]:
                 transceiver = self.__getTransceiverByMid(remote_m.rtp.muxId)
+                codecs = filter_preferred_codecs(
+                    find_common_codecs(CODECS[remote_m.kind], remote_m.rtp.codecs),
+                    transceiver._preferred_codecs,
+                )
+                if not codecs:
+                    raise OperationError(
+                        f"Failed to create {remote_m.kind} answer send parameters"
+                    )
                 media = create_media_description_for_transceiver(
                     transceiver,
                     cname=self.__cname,
+                    codecs=codecs,
                     direction=and_direction(
                         transceiver.direction, transceiver._offerDirection
+                    ),
+                    header_extensions=find_common_header_extensions(
+                        HEADER_EXTENSIONS[remote_m.kind], remote_m.rtp.headerExtensions
                     ),
                     mid=transceiver.mid,
                 )
@@ -660,11 +689,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         self.__assertNotClosed()
 
         # offer codecs
+        offer_codecs = {}
         for transceiver in self.__transceivers:
-            transceiver._codecs = filter_preferred_codecs(
+            offer_codecs[transceiver] = filter_preferred_codecs(
                 CODECS[transceiver.kind][:], transceiver._preferred_codecs
             )
-            transceiver._headerExtensions = HEADER_EXTENSIONS[transceiver.kind][:]
 
         mids = self.__seenMids.copy()
 
@@ -702,7 +731,9 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                     create_media_description_for_transceiver(
                         transceiver,
                         cname=self.__cname,
+                        codecs=offer_codecs[transceiver],
                         direction=transceiver.direction,
+                        header_extensions=HEADER_EXTENSIONS[media_kind][:],
                         mid=mid,
                     )
                 )
@@ -742,7 +773,9 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                 create_media_description_for_transceiver(
                     transceiver,
                     cname=self.__cname,
+                    codecs=offer_codecs[transceiver],
                     direction=transceiver.direction,
+                    header_extensions=HEADER_EXTENSIONS[transceiver.kind][:],
                     mid=allocate_mid(mids),
                 )
             )
@@ -837,6 +870,22 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         description.type = sessionDescription.type
         self.__validate_description(description, is_local=True)
 
+        # Use the codecs in the answer being applied, which may differ from
+        # the last answer generated or the current codec preferences.
+        is_answer = description.type in ["answer", "pranswer"]
+        answer_codecs = {}
+        if is_answer:
+            remote_description = self.__remoteDescription()
+            for i, media in enumerate(description.media):
+                if media.kind in ["audio", "video"]:
+                    codecs = find_common_codecs(CODECS[media.kind], media.rtp.codecs)
+                    if not codecs:
+                        raise OperationError(
+                            f"Failed to set local {media.kind} description "
+                            "send parameters"
+                        )
+                    answer_codecs[i] = codecs
+
         # assign MID
         for i, media in enumerate(description.media):
             mid = media.rtp.muxId
@@ -855,12 +904,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                     iceTransport._role_set = True
 
         # set DTLS role
-        if description.type in ["answer", "pranswer"]:
+        if is_answer:
             for i, media in enumerate(description.media):
                 if media.kind in ["audio", "video"]:
                     transceiver = self.__getTransceiverByMLineIndex(i)
                     transceiver.receiver.transport._set_role(media.dtls.role)
-                    transceiver._setCurrentDirection(media.direction or "sendrecv")
                 else:
                     self.__sctp.transport._set_role(media.dtls.role)
 
@@ -869,6 +917,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         for i, media in enumerate(description.media):
             if media.kind in ["audio", "video"]:
                 transceiver = self.__getTransceiverByMLineIndex(i)
+                if is_answer:
+                    transceiver._codecs = answer_codecs[i]
+                    transceiver._headerExtensions = media.rtp.headerExtensions
+                    transceiver._remote_media = remote_description.media[i]
+                    transceiver._setCurrentDirection(media.direction or "sendrecv")
                 add_transport_description(media, transceiver.receiver.transport)
             else:
                 add_transport_description(media, self.__sctp.transport)
@@ -917,6 +970,7 @@ class RTCPeerConnection(AsyncIOEventEmitter):
 
         # apply description
         iceCandidates: dict[RTCIceTransport, sdp.MediaDescription] = {}
+        answer_parameters = []
         trackEvents = []
         for i, media in enumerate(description.media):
             self.__seenMids.add(media.rtp.muxId)
@@ -948,15 +1002,10 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                         )
                     )
 
-                transceiver._codecs = common
-                transceiver._headerExtensions = find_common_header_extensions(
-                    HEADER_EXTENSIONS[media.kind], media.rtp.headerExtensions
-                )
-
                 # configure direction
                 direction = reverse_direction(media.direction or "sendrecv")
                 if description.type in ["answer", "pranswer"]:
-                    transceiver._setCurrentDirection(direction)
+                    answer_parameters.append((transceiver, media, common, direction))
                 else:
                     transceiver._offerDirection = direction
 
@@ -1067,6 +1116,14 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             for iceTransport, media in iceCandidates.items()
         ]
         await asyncio.gather(*coros)
+
+        for transceiver, media, codecs, direction in answer_parameters:
+            transceiver._codecs = codecs
+            transceiver._headerExtensions = find_common_header_extensions(
+                HEADER_EXTENSIONS[media.kind], media.rtp.headerExtensions
+            )
+            transceiver._remote_media = media
+            transceiver._setCurrentDirection(direction)
 
         # FIXME: in aiortc 2.0.0 emit RTCTrackEvent directly
         for event in trackEvents:
@@ -1256,7 +1313,7 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         return self.__pendingRemoteDescription or self.__currentRemoteDescription
 
     def __remoteRtp(self, transceiver: RTCRtpTransceiver) -> RTCRtpReceiveParameters:
-        media = self.__remoteDescription().media[transceiver._get_mline_index()]
+        media = transceiver._remote_media
 
         receiveParameters = RTCRtpReceiveParameters(
             codecs=transceiver._codecs,

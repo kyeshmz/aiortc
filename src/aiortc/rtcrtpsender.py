@@ -96,6 +96,7 @@ class RTCRtpSender:
             self.__kind = trackOrKind
             self.replaceTrack(None)
         self.__cname: Optional[str] = None
+        self.__codec: Optional[RTCRtpCodecParameters] = None
         self._ssrc = random32()
         self._rtx_ssrc = random32()
         # FIXME: how should this be initialised?
@@ -117,6 +118,7 @@ class RTCRtpSender:
         self.__rtx_sequence_number = random_sequence_number()
         self.__started = False
         self.__stats = RTCStatsReport()
+        self.__stopped = False
         self.__transport = transport
 
         # stats
@@ -207,24 +209,31 @@ class RTCRtpSender:
 
         :param parameters: The :class:`RTCRtpSendParameters` for the sender.
         """
+        if self.__stopped:
+            return
+
+        self.__cname = parameters.rtcp.cname
+        self.__mid = parameters.muxId
+        codec = next(c for c in parameters.codecs if not is_rtx(c))
+        if codec != self.__codec:
+            self.__codec = codec
+            self.__rtp_history.clear()
+
+        self.__rtx_payload_type = next(
+            (
+                c.payloadType
+                for c in parameters.codecs
+                if is_rtx(c) and c.parameters.get("apt") == codec.payloadType
+            ),
+            None,
+        )
+
+        self.__transport._register_rtp_sender(self, parameters)
+        self.__rtp_header_extensions_map = rtp.HeaderExtensionsMap()
+        self.__rtp_header_extensions_map.configure(parameters)
+
         if not self.__started:
-            self.__cname = parameters.rtcp.cname
-            self.__mid = parameters.muxId
-
-            # make note of the RTP header extension IDs
-            self.__transport._register_rtp_sender(self, parameters)
-            self.__rtp_header_extensions_map.configure(parameters)
-
-            # make note of RTX payload type
-            for codec in parameters.codecs:
-                if (
-                    is_rtx(codec)
-                    and codec.parameters["apt"] == parameters.codecs[0].payloadType
-                ):
-                    self.__rtx_payload_type = codec.payloadType
-                    break
-
-            self.__rtp_task = asyncio.ensure_future(self._run_rtp(parameters.codecs[0]))
+            self.__rtp_task = asyncio.ensure_future(self._run_rtp())
             self.__rtcp_task = asyncio.ensure_future(self._run_rtcp())
             self.__started = True
 
@@ -232,6 +241,7 @@ class RTCRtpSender:
         """
         Irreversibly stop the sender.
         """
+        self.__stopped = True
         if self.__started:
             self.__transport._unregister_rtp_sender(self)
 
@@ -354,27 +364,46 @@ class RTCRtpSender:
         """
         self.__force_keyframe = True
 
-    async def _run_rtp(self, codec: RTCRtpCodecParameters) -> None:
+    async def _run_rtp(self) -> None:
         self.__log_debug("- RTP started")
         self.__rtp_started.set()
 
+        codec = self.__codec
         sequence_number = random_sequence_number()
         timestamp_origin = random32()
+        last_packet_time: Optional[float] = None
+        rebase_timestamp = False
         try:
             while True:
                 if not self.__track:
                     await asyncio.sleep(0.02)
                     continue
 
+                if self.__codec is not codec:
+                    codec = self.__codec
+                    self.__encoder = None
+                    self._send_keyframe()
+                    rebase_timestamp = True
+
                 # Fetch the next encoded frame. This can be `None` if the sender
                 # is disabled, in which case we just continue the loop.
                 enc_frame = await self._next_encoded_frame(codec)
-                if enc_frame is None:
+                if enc_frame is None or self.__codec is not codec:
                     continue
 
+                if rebase_timestamp and last_packet_time is not None:
+                    # A new encoder can start with a different timestamp origin.
+                    elapsed = self.__loop.time() - last_packet_time
+                    ticks = max(1, round(elapsed * codec.clockRate))
+                    timestamp_origin = uint32_add(
+                        self.__rtp_timestamp, ticks - enc_frame.timestamp
+                    )
+                rebase_timestamp = False
                 timestamp = uint32_add(timestamp_origin, enc_frame.timestamp)
 
                 for i, payload in enumerate(enc_frame.payloads):
+                    if self.__codec is not codec:
+                        break
                     packet = RtpPacket(
                         payload_type=codec.payloadType,
                         sequence_number=sequence_number,
@@ -400,6 +429,7 @@ class RTCRtpSender:
                     packet_bytes = packet.serialize(self.__rtp_header_extensions_map)
                     await self.transport._send_rtp(packet_bytes)
 
+                    last_packet_time = self.__loop.time()
                     self.__ntp_timestamp = clock.current_ntp_time()
                     self.__rtp_timestamp = packet.timestamp
                     self.__octet_count += len(payload)

@@ -14,12 +14,12 @@
    :target: https://pypi.python.org/pypi/aiortc
    :alt: Python versions
 
-.. image:: https://github.com/aiortc/aiortc/workflows/tests/badge.svg
-   :target: https://github.com/aiortc/aiortc/actions
+.. image:: https://github.com/kyeshmz/aiortc/actions/workflows/tests.yml/badge.svg
+   :target: https://github.com/kyeshmz/aiortc/actions/workflows/tests.yml
    :alt: Tests
 
-.. image:: https://img.shields.io/codecov/c/github/aiortc/aiortc.svg
-   :target: https://codecov.io/gh/aiortc/aiortc
+.. image:: https://img.shields.io/codecov/c/github/kyeshmz/aiortc.svg
+   :target: https://codecov.io/gh/kyeshmz/aiortc
    :alt: Coverage
 
 .. image:: https://readthedocs.org/projects/aiortc/badge/?version=latest

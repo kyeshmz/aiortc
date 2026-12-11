@@ -992,6 +992,12 @@ class Stream:
 
 
 class RemoteBitrateEstimatorTest(TestCase):
+    def test_same_millisecond_keeps_all_packets(self) -> None:
+        estimator = RemoteBitrateEstimator()
+        estimator.add(arrival_time_ms=1000, abs_send_time=0, payload_size=100, ssrc=1)
+        estimator.add(arrival_time_ms=1000, abs_send_time=1, payload_size=200, ssrc=1)
+        self.assertEqual(estimator.incoming_bitrate.rate(1001), 1_200_000)
+
     def test_periodic_feedback_and_early_overuse_feedback(self) -> None:
         estimator = RemoteBitrateEstimator()
         stream = Stream(capacity=500000)

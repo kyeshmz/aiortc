@@ -162,6 +162,8 @@ def ipaddress_to_sdp(addr: str) -> str:
 def parameters_from_sdp(sdp: str) -> ParametersDict:
     parameters: ParametersDict = {}
     for param in sdp.split(";"):
+        # Semicolons may be followed by a space, as in RFC 7587 section 7.
+        param = param.strip()
         if "=" in param:
             k, v = param.split("=", 1)
             if k in FMTP_INT_PARAMETERS:

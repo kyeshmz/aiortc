@@ -2,10 +2,12 @@ import fractions
 import logging
 import re
 from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from struct import pack, unpack_from
 from typing import Optional, cast
 
 import av
+from av.filter import Graph
 from av.frame import Frame
 from av.packet import Packet
 from av.video.codeccontext import VideoCodecContext
@@ -24,6 +26,7 @@ MAX_BITRATE = 3000000
 MAX_FRAME_RATE = 30
 PACKET_MAX = 1300
 DEFAULT_LEVEL = 93
+MIN_CU_SIZE = 8
 H265_PARAMETERS: ParametersDict = {
     "profile-id": "1",
     "tier-flag": "0",
@@ -48,6 +51,7 @@ LEVEL_IDS = (*LEVEL_LIMITS, 120, 123, 150, 153, 156, 180, 183, 186)
 
 
 def parse_h265_parameters(parameters: ParametersDict) -> int:
+    parameters = {key.lower(): value for key, value in parameters.items()}
     supported = {
         "profile-space": "0",
         "profile-id": "1",
@@ -57,10 +61,22 @@ def parse_h265_parameters(parameters: ParametersDict) -> int:
         "tx-mode": "SRST",
         "sprop-max-don-diff": "0",
     }
+    # RFC 7798 section 7.2 requires ignoring unrecognized parameters.
+    # Ignore SDP parameter-set hints as well: decoding relies on in-band sets.
+    # These known parameters describe unsupported configurations or limits.
+    unsupported = {
+        "max-fps",
+        "max-recv-level-id",
+        "packetization-mode",
+        "recv-sub-layer-id",
+        "sprop-depack-buf-bytes",
+        "sprop-depack-buf-nalus",
+        "sprop-sub-layer-id",
+    }
     for key, value in parameters.items():
-        if key == "level-id":
-            continue
-        if key not in supported or str(value).lower() != supported[key].lower():
+        if key in unsupported or (
+            key in supported and str(value).lower() != supported[key].lower()
+        ):
             raise ValueError(f"Unsupported HEVC parameter {key}={value}")
 
     level = str(parameters.get("level-id", DEFAULT_LEVEL))
@@ -77,7 +93,11 @@ def negotiate_h265_parameters(
 
 
 def _nal_type(data: bytes) -> int:
-    if len(data) < 3:
+    if len(data) < 2:
+        raise ValueError("HEVC NAL unit is too short")
+    nal_type = (data[0] >> 1) & 0x3F
+    # End-of-sequence and end-of-bitstream NAL units can have no payload.
+    if len(data) == 2 and nal_type not in (36, 37):
         raise ValueError("HEVC NAL unit is too short")
     if data[0] & 0x80:
         raise ValueError("HEVC forbidden bit is set")
@@ -85,7 +105,7 @@ def _nal_type(data: bytes) -> int:
         raise ValueError("HEVC multilayer streams are not supported")
     if not data[1] & 7:
         raise ValueError("HEVC temporal ID is zero")
-    return (data[0] >> 1) & 0x3F
+    return nal_type
 
 
 class H265PayloadDescriptor:
@@ -162,6 +182,8 @@ class H265Encoder(Encoder):
         if level_id not in LEVEL_LIMITS:
             raise ValueError("Unsupported HEVC encoder level")
         self.codec: Optional[VideoCodecContext] = None
+        self._frame_graph: Optional[Graph] = None
+        self._frame_format: Optional[tuple[int, int, str]] = None
         self.level_id = level_id
         self.__target_bitrate = min(DEFAULT_BITRATE, LEVEL_LIMITS[level_id][2])
 
@@ -220,7 +242,10 @@ class H265Encoder(Encoder):
     ) -> tuple[list[bytes], int]:
         assert isinstance(frame, av.VideoFrame)
         max_pixels, max_samples, _ = LEVEL_LIMITS[self.level_id]
-        pixels = frame.width * frame.height
+        # x265 pads each coded dimension to a multiple of the minimum CU size.
+        coded_width = (frame.width + MIN_CU_SIZE - 1) // MIN_CU_SIZE * MIN_CU_SIZE
+        coded_height = (frame.height + MIN_CU_SIZE - 1) // MIN_CU_SIZE * MIN_CU_SIZE
+        pixels = coded_width * coded_height
         if (
             frame.width < 16
             or frame.height < 16
@@ -228,7 +253,7 @@ class H265Encoder(Encoder):
             or frame.height % 2
             or pixels > max_pixels
             or pixels * MAX_FRAME_RATE > max_samples
-            or max(frame.width, frame.height) ** 2 > 8 * max_pixels
+            or max(coded_width, coded_height) ** 2 > 8 * max_pixels
         ):
             raise ValueError(
                 "Frame dimensions exceed the negotiated HEVC level at 30 fps"
@@ -242,7 +267,6 @@ class H265Encoder(Encoder):
         ):
             self.codec = None
 
-        frame.pict_type = PictureType.I if force_keyframe else PictureType.NONE
         if self.codec is None:
             codec = av.CodecContext.create("libx265", "w")
             assert isinstance(codec, VideoCodecContext)
@@ -252,7 +276,8 @@ class H265Encoder(Encoder):
             self.codec.bit_rate = self.target_bitrate
             self.codec.pix_fmt = "yuv420p"
             self.codec.framerate = fractions.Fraction(MAX_FRAME_RATE, 1)
-            self.codec.time_base = fractions.Fraction(1, MAX_FRAME_RATE)
+            # Retain RTP timestamp precision even when x265 buffers a picture.
+            self.codec.time_base = VIDEO_TIME_BASE
             self.codec.thread_count = 1
             self.codec.profile = "Main"
             self.codec.options = {
@@ -262,6 +287,7 @@ class H265Encoder(Encoder):
                 "x265-params": (
                     "pools=none:frame-threads=1:wpp=0:log-level=error:"
                     "repeat-headers=1:annexb=1:bframes=0:open-gop=0:"
+                    f"min-cu-size={MIN_CU_SIZE}:"
                     f"level-idc={self.level_id / 30:g}:high-tier=0:"
                     f"vbv-maxrate={self.target_bitrate // 1000}:"
                     f"vbv-bufsize={self.target_bitrate // 1000}"
@@ -272,8 +298,42 @@ class H265Encoder(Encoder):
             frame.time_base.numerator, frame.time_base.denominator
         )
         timestamp = convert_timebase(frame.pts, time_base, VIDEO_TIME_BASE)
-        data = b"".join(bytes(packet) for packet in self.codec.encode(frame))
-        return self._packetize(self._split_bitstream(data)) if data else [], timestamp
+
+        # Relay subscribers may encode the same frame concurrently. Get an
+        # independent frame header before setting picture type or rebasing PTS.
+        frame_format = (frame.width, frame.height, frame.format.name)
+        if self._frame_format != frame_format:
+            graph = Graph()
+            # Older PyAV releases do not expose this setting.
+            with suppress(AttributeError):
+                graph.threads = 1
+            graph.link_nodes(
+                graph.add_buffer(
+                    width=frame.width,
+                    height=frame.height,
+                    format=frame.format,
+                    time_base=VIDEO_TIME_BASE,
+                ),
+                graph.add("buffersink"),
+            )
+            graph.configure()
+            self._frame_graph = graph
+            self._frame_format = frame_format
+        self._frame_graph.vpush(frame)
+        encode_frame = self._frame_graph.vpull()
+        encode_frame.color_range = frame.color_range
+        encode_frame.colorspace = frame.colorspace
+        encode_frame.pts = timestamp
+        encode_frame.pict_type = PictureType.I if force_keyframe else PictureType.NONE
+
+        packets = self.codec.encode(encode_frame)
+        if not packets:
+            return [], timestamp
+        timestamp = convert_timebase(
+            packets[0].pts, packets[0].time_base, VIDEO_TIME_BASE
+        )
+        data = b"".join(bytes(packet) for packet in packets)
+        return self._packetize(self._split_bitstream(data)), timestamp
 
     def pack(self, packet: Packet) -> tuple[list[bytes], int]:
         assert isinstance(packet, av.Packet)
@@ -281,13 +341,13 @@ class H265Encoder(Encoder):
             packet.time_base.numerator, packet.time_base.denominator
         )
         timestamp = convert_timebase(packet.pts, time_base, VIDEO_TIME_BASE)
+        data = bytes(packet)
         if packet.stream is not None:
             bitstream_filter = av.BitStreamFilterContext(
                 b"hevc_mp4toannexb", packet.stream
             )
-            data = b"".join(bytes(p) for p in bitstream_filter.filter(packet))
-        else:
-            data = bytes(packet)
+            # FFmpeg takes ownership of the packet submitted to the filter.
+            data = b"".join(bytes(p) for p in bitstream_filter.filter(av.Packet(data)))
         return self._packetize(self._split_bitstream(data)), timestamp
 
     @property

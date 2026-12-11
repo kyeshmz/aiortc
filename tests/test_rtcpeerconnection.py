@@ -1,8 +1,10 @@
 import asyncio
 import re
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import Optional, Union
 from unittest import TestCase
+from unittest.mock import patch
 
 import aioice.stun
 from aiortc import (
@@ -32,6 +34,7 @@ from aiortc.rtcrtpparameters import (
     RTCRtpCodecParameters,
 )
 from aiortc.rtcrtpsender import RTCRtpSender
+from aiortc.rtp import RtpPacket, is_rtcp
 from aiortc.sdp import SessionDescription
 from aiortc.stats import RTCStatsReport
 from av import VideoFrame
@@ -158,7 +161,7 @@ class RTCRtpCodecParametersTest(TestCase):
             ],
         )
 
-    def find_common_codecs_dynamic(self) -> None:
+    def test_find_common_codecs_dynamic(self) -> None:
         local_codecs = [
             RTCRtpCodecParameters(
                 mimeType="audio/opus", clockRate=48000, channels=2, payloadType=96
@@ -191,7 +194,7 @@ class RTCRtpCodecParametersTest(TestCase):
             ],
         )
 
-    def find_common_codecs_feedback(self) -> None:
+    def test_find_common_codecs_feedback(self) -> None:
         local_codecs = [
             RTCRtpCodecParameters(
                 mimeType="video/VP8",
@@ -220,6 +223,26 @@ class RTCRtpCodecParametersTest(TestCase):
         self.assertEqual(common[0].name, "VP8")
         self.assertEqual(common[0].payloadType, 120)
         self.assertEqual(common[0].rtcpFeedback, [RTCRtcpFeedback(type="nack")])
+
+    def test_find_common_codecs_rejects_invalid_mux_payload_types(self) -> None:
+        local = RTCRtpCodecParameters(
+            mimeType="video/VP8", clockRate=90000, payloadType=97
+        )
+        for payload_type in (64, 80, 95, 128):
+            with self.subTest(payload_type=payload_type):
+                self.assertEqual(
+                    find_common_codecs(
+                        [local],
+                        [
+                            RTCRtpCodecParameters(
+                                mimeType="video/VP8",
+                                clockRate=90000,
+                                payloadType=payload_type,
+                            )
+                        ],
+                    ),
+                    [],
+                )
 
     def test_find_common_codecs_rtx(self) -> None:
         local_codecs = [
@@ -251,6 +274,9 @@ class RTCRtpCodecParametersTest(TestCase):
                 clockRate=90000,
                 payloadType=99,
                 parameters={"apt": 98},
+            ),
+            RTCRtpCodecParameters(
+                mimeType="video/rtx", clockRate=90000, payloadType=102
             ),
         ]
         common = find_common_codecs(local_codecs, remote_codecs)
@@ -5358,6 +5384,285 @@ a=rtpmap:0 PCMU/8000
                     )
                 finally:
                     await asyncio.gather(offerer.close(), answerer.close())
+
+    @asynctest
+    async def test_connect_video_switches_codec_after_pranswer(self) -> None:
+        class ResizableVideoTrack(VideoStreamTrack):
+            width = 320
+
+            async def recv(self) -> VideoFrame:
+                pts, time_base = await self.next_timestamp()
+                frame = VideoFrame(width=self.width, height=240)
+                for plane in frame.planes:
+                    plane.update(bytes(plane.buffer_size))
+                frame.pts = pts
+                frame.time_base = time_base
+                return frame
+
+        def observe_rtp(
+            pc: RTCPeerConnection, patches: ExitStack
+        ) -> asyncio.Queue[RtpPacket]:
+            transport = pc.getSenders()[0].transport
+            send_rtp = transport._send_rtp
+            packets: asyncio.Queue[RtpPacket] = asyncio.Queue()
+
+            async def capture(data: bytes) -> None:
+                if not is_rtcp(data):
+                    packets.put_nowait(RtpPacket.parse(data))
+                await send_rtp(data)
+
+            patches.enter_context(patch.object(transport, "_send_rtp", new=capture))
+            return packets
+
+        async def wait_for_payload(
+            packets: asyncio.Queue[RtpPacket], payload_type: int
+        ) -> RtpPacket:
+            while True:
+                packet = await packets.get()
+                if packet.payload_type == payload_type:
+                    return packet
+
+        async def wait_for_width(track: MediaStreamTrack, width: int) -> None:
+            while True:
+                frame = await track.recv()
+                assert isinstance(frame, VideoFrame)
+                if frame.width == width:
+                    self.assertEqual(frame.height, 240)
+                    return
+
+        offerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        answerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        offer_track = ResizableVideoTrack()
+        answer_track = ResizableVideoTrack()
+        offerer.addTrack(offer_track)
+        transceiver = answerer.addTransceiver(answer_track)
+        capabilities = RTCRtpSender.getCapabilities("video").codecs
+        try:
+            with ExitStack() as patches:
+                outgoing = [observe_rtp(pc, patches) for pc in (offerer, answerer)]
+                await offerer.setLocalDescription()
+                await answerer.setRemoteDescription(offerer.localDescription)
+                transceiver.setCodecPreferences(
+                    [
+                        c
+                        for c in capabilities
+                        if c.mimeType in ("video/H264", "video/rtx")
+                    ]
+                )
+                answer = await answerer.createAnswer()
+                provisional = RTCSessionDescription(sdp=answer.sdp, type="pranswer")
+                await answerer.setLocalDescription(provisional)
+                await offerer.setRemoteDescription(answerer.localDescription)
+                h264_pt = SessionDescription.parse(provisional.sdp).media[0].fmt[0]
+                initial_packets = await asyncio.gather(
+                    *(
+                        asyncio.wait_for(wait_for_payload(packets, h264_pt), timeout=10)
+                        for packets in outgoing
+                    )
+                )
+                incoming = [pc.getReceivers()[0].track for pc in (offerer, answerer)]
+                await asyncio.gather(
+                    *(
+                        asyncio.wait_for(wait_for_width(track, 320), timeout=10)
+                        for track in incoming
+                    )
+                )
+
+                transceiver.setCodecPreferences(
+                    [
+                        c
+                        for c in capabilities
+                        if c.mimeType in ("video/H265", "video/rtx")
+                    ]
+                )
+                answer = await answerer.createAnswer()
+                parsed_answer = SessionDescription.parse(answer.sdp).media[0]
+                self.assertEqual(
+                    [c.mimeType for c in parsed_answer.rtp.codecs],
+                    ["video/H265", "video/rtx"],
+                )
+                hevc_pt = parsed_answer.fmt[0]
+                self.assertNotEqual(hevc_pt, h264_pt)
+                for packets in outgoing:
+                    while not packets.empty():
+                        packets.get_nowait()
+                    packet = await asyncio.wait_for(packets.get(), timeout=10)
+                    self.assertEqual(packet.payload_type, h264_pt)
+
+                await answerer.setLocalDescription(answer)
+                await offerer.setRemoteDescription(answerer.localDescription)
+                final_packets = await asyncio.gather(
+                    *(
+                        asyncio.wait_for(wait_for_payload(packets, hevc_pt), timeout=10)
+                        for packets in outgoing
+                    )
+                )
+                self.assertEqual(
+                    [packet.ssrc for packet in final_packets],
+                    [packet.ssrc for packet in initial_packets],
+                )
+                # A different size verifies that the decoded frames arrived
+                # after the codec switch, rather than from the old frame queue.
+                offer_track.width = answer_track.width = 640
+                await asyncio.gather(
+                    *(
+                        asyncio.wait_for(wait_for_width(track, 640), timeout=10)
+                        for track in incoming
+                    )
+                )
+                self.assertEqual(offerer.signalingState, "stable")
+                self.assertEqual(answerer.signalingState, "stable")
+        finally:
+            await asyncio.gather(offerer.close(), answerer.close())
+
+    @asynctest
+    async def test_createAnswer_keeps_offered_hevc_and_rtx_payload_types(self) -> None:
+        offerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        answerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        try:
+            offerer.addTransceiver("video")
+            offer = SessionDescription.parse((await offerer.createOffer()).sdp)
+            media = offer.media[0]
+            h264 = next(c for c in media.rtp.codecs if c.mimeType == "video/H264")
+            hevc = next(c for c in media.rtp.codecs if c.mimeType == "video/H265")
+            rtx = next(
+                c
+                for c in media.rtp.codecs
+                if c.parameters.get("apt") == hevc.payloadType
+            )
+            h264.payloadType = 103
+            hevc.payloadType = 35
+            hints = {
+                "sprop-vps": "QAEMAf//",
+                "sprop-sps": "QgE=",
+                "sprop-pps": "RAE=",
+                "sprop-sei": "TgE=",
+                "x-example": "ignored",
+            }
+            hevc.parameters.update({"level-id": "60", **hints})
+            rtx.payloadType = 36
+            rtx.parameters = {"rtx-time": "200", "apt": 35}
+
+            for rtx_first in (False, True):
+                with self.subTest(rtx_first=rtx_first):
+                    media.rtp.codecs = (
+                        [rtx, hevc, h264] if rtx_first else [hevc, rtx, h264]
+                    )
+                    media.fmt = [c.payloadType for c in media.rtp.codecs]
+                    await answerer.setRemoteDescription(
+                        RTCSessionDescription(
+                            sdp=str(offer).replace(";", "; "), type="offer"
+                        )
+                    )
+                    answer = await answerer.createAnswer()
+                    answer_media = SessionDescription.parse(answer.sdp).media[0]
+                    self.assertEqual(answer_media.fmt, [35, 36, 103])
+                    self.assertEqual(
+                        [(c.mimeType, c.payloadType) for c in answer_media.rtp.codecs],
+                        [("video/H265", 35), ("video/rtx", 36), ("video/H264", 103)],
+                    )
+                    hevc_answer, rtx_answer, _ = answer_media.rtp.codecs
+                    self.assertEqual(hevc_answer.parameters["level-id"], "60")
+                    self.assertTrue(hints.keys().isdisjoint(hevc_answer.parameters))
+                    self.assertEqual(rtx_answer.parameters["apt"], 35)
+        finally:
+            await asyncio.gather(offerer.close(), answerer.close())
+
+    @asynctest
+    async def test_createAnswer_uses_codec_preferences_set_after_remote_offer(
+        self,
+    ) -> None:
+        offerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        answerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        try:
+            offerer.addTrack(VideoStreamTrack())
+            transceiver = answerer.addTransceiver(VideoStreamTrack())
+            capabilities = RTCRtpSender.getCapabilities("video").codecs
+            transceiver.setCodecPreferences(
+                [c for c in capabilities if c.mimeType == "video/VP8"]
+            )
+            await offerer.setLocalDescription()
+            await answerer.setRemoteDescription(offerer.localDescription)
+
+            transceiver.setCodecPreferences(
+                [c for c in capabilities if c.mimeType in ("video/H265", "video/rtx")]
+            )
+            hevc_answer = await answerer.createAnswer()
+            hevc_media = SessionDescription.parse(hevc_answer.sdp).media[0]
+            self.assertEqual(
+                [c.mimeType for c in hevc_media.rtp.codecs],
+                ["video/H265", "video/rtx"],
+            )
+
+            # An unapplied answer using different preferences must not change
+            # the codecs used when the first answer is applied.
+            transceiver.setCodecPreferences([])
+            default_answer = await answerer.createAnswer()
+            default_media = SessionDescription.parse(default_answer.sdp).media[0]
+            self.assertEqual(default_media.rtp.codecs[0].mimeType, "video/VP8")
+            await answerer.setLocalDescription(hevc_answer)
+            await offerer.setRemoteDescription(answerer.localDescription)
+
+            for frame in await asyncio.gather(
+                asyncio.wait_for(offerer.getReceivers()[0].track.recv(), timeout=10),
+                asyncio.wait_for(answerer.getReceivers()[0].track.recv(), timeout=10),
+            ):
+                assert isinstance(frame, VideoFrame)
+                self.assertEqual((frame.width, frame.height), (640, 480))
+        finally:
+            await asyncio.gather(offerer.close(), answerer.close())
+
+    @asynctest
+    async def test_createAnswer_no_common_preferred_codec(self) -> None:
+        offerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        answerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        try:
+            capabilities = RTCRtpSender.getCapabilities("video").codecs
+            offerer.addTransceiver("video").setCodecPreferences(
+                [c for c in capabilities if c.mimeType == "video/VP8"]
+            )
+            await answerer.setRemoteDescription(await offerer.createOffer())
+            transceiver = answerer.getTransceivers()[0]
+            transceiver.setCodecPreferences(
+                [c for c in capabilities if c.mimeType == "video/H265"]
+            )
+            with self.assertRaisesRegex(
+                OperationError, "Failed to create video answer send parameters"
+            ):
+                await answerer.createAnswer()
+            self.assertEqual(answerer.signalingState, "have-remote-offer")
+            self.assertIsNone(answerer.localDescription)
+
+            transceiver.setCodecPreferences([])
+            self.assertEqual((await answerer.createAnswer()).type, "answer")
+        finally:
+            await asyncio.gather(offerer.close(), answerer.close())
+
+    @asynctest
+    async def test_setLocalDescription_no_supported_answer_codec(self) -> None:
+        offerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        answerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        try:
+            offerer.addTransceiver("video")
+            await answerer.setRemoteDescription(await offerer.createOffer())
+            answer = await answerer.createAnswer()
+            parsed = SessionDescription.parse(answer.sdp)
+            parsed.media[0].fmt = [97]
+            parsed.media[0].rtp.codecs = [
+                RTCRtpCodecParameters(
+                    mimeType="video/unknown", clockRate=90000, payloadType=97
+                )
+            ]
+            with self.assertRaisesRegex(
+                OperationError, "Failed to set local video description send parameters"
+            ):
+                await answerer.setLocalDescription(
+                    RTCSessionDescription(sdp=str(parsed), type="answer")
+                )
+            self.assertEqual(answerer.signalingState, "have-remote-offer")
+            self.assertIsNone(answerer.localDescription)
+        finally:
+            await asyncio.gather(offerer.close(), answerer.close())
 
     @asynctest
     async def test_setLocalDescription_implicit(self) -> None:
