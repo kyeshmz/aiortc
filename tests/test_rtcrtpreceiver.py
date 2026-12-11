@@ -690,13 +690,18 @@ class RTCRtpReceiverTest(CodecTestCase):
                 old_packet = RtpPacket(
                     payload_type=100, sequence_number=2, ssrc=1234, payload=b"\x10old"
                 )
+                # An aggregation packet with the parameter sets and an IDR slice.
                 new_packet = RtpPacket(
                     payload_type=103,
                     marker=1,
                     sequence_number=516,
                     ssrc=1234,
                     timestamp=3000,
-                    payload=b"\x26\x01new",
+                    payload=b"\x60\x01"
+                    b"\x00\x03\x40\x01a"
+                    b"\x00\x03\x42\x01b"
+                    b"\x00\x03\x44\x01c"
+                    b"\x00\x05\x26\x01new",
                 )
                 provisional = RTCRtpReceiveParameters(codecs=[VP8_CODEC, H265_CODEC])
                 final = RTCRtpReceiveParameters(codecs=[H265_CODEC])
@@ -779,7 +784,13 @@ class RTCRtpReceiverTest(CodecTestCase):
                 )
                 self.assertEqual(
                     [call.args[0].data for call in decoder.decode.call_args_list],
-                    [keyframe, b"\x00\x00\x00\x01\x26\x01new"],
+                    [
+                        keyframe,
+                        b"\x00\x00\x00\x01\x40\x01a"
+                        b"\x00\x00\x00\x01\x42\x01b"
+                        b"\x00\x00\x00\x01\x44\x01c"
+                        b"\x00\x00\x00\x01\x26\x01new",
+                    ],
                 )
 
     @asynctest
@@ -814,6 +825,50 @@ class RTCRtpReceiverTest(CodecTestCase):
         self.assertEqual(
             decoder.decode.call_args.args[0].data, b"\x00\x00\x00\x9d\x01\x2afirstlast"
         )
+
+    @asynctest
+    async def test_rtp_h265_keyframe_without_parameter_sets(self) -> None:
+        encoder = get_encoder(H265_CODEC)
+        sequence = 0
+        frames: list[list[RtpPacket]] = []
+        for pts in (0, 3000):
+            payloads, timestamp = encoder.encode(
+                self.create_video_frame(160, 120, pts), force_keyframe=True
+            )
+            packets = []
+            for packet_index, payload in enumerate(payloads):
+                packets.append(
+                    RtpPacket(
+                        payload_type=103,
+                        marker=int(packet_index == len(payloads) - 1),
+                        sequence_number=sequence,
+                        timestamp=timestamp,
+                        ssrc=1234,
+                        payload=payload,
+                    )
+                )
+                sequence += 1
+            frames.append(packets)
+
+        async with create_receiver("video") as receiver:
+            receiver._track = RemoteStreamTrack(kind="video")
+            with patch.object(
+                receiver, "_send_rtcp_pli", new_callable=AsyncMock
+            ) as pli:
+                await receiver.receive(RTCRtpReceiveParameters(codecs=[H265_CODEC]))
+
+                # The first packet of the stream, which carries the parameter
+                # sets, is lost. The rest of the keyframe cannot be decoded, so
+                # another keyframe is requested.
+                for packet in frames[0][1:]:
+                    await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+                pli.assert_awaited_once_with(1234)
+
+                # The next keyframe is complete.
+                for packet in frames[1]:
+                    await receiver._handle_rtp_packet(packet, arrival_time_ms=0)
+            frame = self.ensureIsInstance(await receiver.track.recv(), av.VideoFrame)
+            self.assertEqual((frame.width, frame.height), (160, 120))
 
     @asynctest
     async def test_rtp_h265_recovers_from_loss_with_retransmitted_keyframe(

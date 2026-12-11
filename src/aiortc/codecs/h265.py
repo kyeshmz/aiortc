@@ -35,6 +35,9 @@ H265_PARAMETERS: ParametersDict = {
     "sprop-max-don-diff": "0",
 }
 
+NAL_TYPE_VPS = 32
+NAL_TYPE_SPS = 33
+NAL_TYPE_PPS = 34
 NAL_TYPE_AP = 48
 NAL_TYPE_FU = 49
 START_CODE = b"\x00\x00\x00\x01"
@@ -162,10 +165,18 @@ def h265_depayload(payload: bytes) -> bytes:
 def h265_is_keyframe(data: bytes) -> bool:
     # HEVC IRAP NAL unit types are 16 to 23 (RFC 7798 section 3.1.1).
     try:
-        units = H265Encoder._split_bitstream(data)
-        return any(16 <= _nal_type(unit) <= 23 for unit in units)
+        nal_types = {_nal_type(unit) for unit in H265Encoder._split_bitstream(data)}
     except ValueError:
         return False
+
+    # Decoding relies on in-band parameter sets. Without them the decoder skips
+    # the picture and reports no error, so no keyframe would be requested.
+    # libwebrtc does not assemble such a frame either (h26x_packet_buffer.cc).
+    return any(16 <= nal_type <= 23 for nal_type in nal_types) and nal_types >= {
+        NAL_TYPE_VPS,
+        NAL_TYPE_SPS,
+        NAL_TYPE_PPS,
+    }
 
 
 class H265Decoder(Decoder):

@@ -212,12 +212,21 @@ class H265NegotiationTest(TestCase):
 
 class H265PayloadTest(TestCase):
     def test_is_keyframe(self) -> None:
-        parameter_sets = b"\x00\x00\x00\x01\x40\x01a\x00\x00\x01\x42\x01b"
+        vps = b"\x00\x00\x00\x01\x40\x01a"
+        sps = b"\x00\x00\x01\x42\x01b"
+        pps = b"\x00\x00\x01\x44\x01c"
+        parameter_sets = vps + sps + pps
         for nal_type in range(48):
-            data = parameter_sets + b"\x00\x00\x01" + bytes([nal_type << 1, 1]) + b"c"
+            data = parameter_sets + b"\x00\x00\x01" + bytes([nal_type << 1, 1]) + b"d"
             with self.subTest(nal_type=nal_type):
                 self.assertEqual(is_keyframe(H265_CODEC, data), 16 <= nal_type <= 23)
         self.assertFalse(is_keyframe(H265_CODEC, parameter_sets))
+
+        # An IRAP picture cannot be decoded without all of its parameter sets.
+        idr = b"\x00\x00\x01\x26\x01d"
+        for present in (vps + sps, vps + pps, b"\x00" + sps + pps, b"\x00"):
+            with self.subTest(present=present):
+                self.assertFalse(is_keyframe(H265_CODEC, present + idr))
 
     def test_is_keyframe_invalid_data(self) -> None:
         for data in (
@@ -519,6 +528,26 @@ class H265Test(CodecTestCase):
                 self.assertEqual(frame.pts, 466)
                 self.assertEqual(frame.time_base, time_base)
                 self.assertEqual(frame.pict_type, PictureType.P)
+
+    def test_keyframe_without_parameter_sets(self) -> None:
+        encoder = H265Encoder()
+        payloads, timestamp = encoder.encode(
+            self.create_video_frame(640, 480, 0), force_keyframe=True
+        )
+        data = b"".join(map(h265_depayload, payloads))
+        self.assertTrue(is_keyframe(H265_CODEC, data))
+        self.assertEqual(len(H265Decoder().decode(JitterFrame(data, timestamp))), 1)
+
+        # The packet which carries the parameter sets is lost. A decoder which
+        # never received them skips the picture without reporting an error, so
+        # the frame must not pass for a keyframe.
+        data = b"".join(
+            b"\x00\x00\x00\x01" + unit
+            for unit in H265Encoder._split_bitstream(data)
+            if (unit[0] >> 1) & 63 not in (32, 33, 34)
+        )
+        self.assertEqual(H265Decoder().decode(JitterFrame(data, timestamp)), [])
+        self.assertFalse(is_keyframe(H265_CODEC, data))
 
     def test_keyframes_bitrate_and_resolution(self) -> None:
         encoder = H265Encoder()
