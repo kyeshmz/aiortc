@@ -6222,6 +6222,30 @@ a=rtpmap:8 PCMA/8000
         await pc2.close()
 
     @asynctest
+    async def test_setRemoteDescription_stopped_transceiver_without_mid(self) -> None:
+        pc1 = RTCPeerConnection()
+        pc2 = RTCPeerConnection()
+
+        # The first transceiver is stopped before it is ever negotiated.
+        stopped = pc1.addTransceiver("video")
+        await stopped.stop()
+        transceiver = pc1.addTransceiver("video")
+
+        await pc1.setLocalDescription(await pc1.createOffer())
+        await pc2.setRemoteDescription(pc1.localDescription)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        await pc1.setRemoteDescription(pc2.localDescription)
+
+        # The answer applies to the transceiver which was offered.
+        self.assertIsNone(stopped.mid)
+        self.assertIsNone(stopped.currentDirection)
+        self.assertEqual(transceiver.mid, "0")
+        self.assertEqual(transceiver.currentDirection, "sendonly")
+
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
     async def test_setRemoteDescription_media_datachannel_bundled(self) -> None:
         pc1 = RTCPeerConnection()
         pc2 = RTCPeerConnection()
