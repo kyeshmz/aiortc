@@ -777,6 +777,27 @@ class SctpStreamTest(TestCase):
         self.assertEqual(stream.reassembly, [])
         self.assertEqual(stream.sequence_number, 0)
 
+    def test_unordered_after_incomplete_message(self) -> None:
+        stream = InboundStream()
+        chunks = self.factory.create(
+            [b"foo", b"bar"], ordered=False
+        ) + self.factory.create([b"baz"], ordered=False)
+
+        # Feed the first fragment of the first message.
+        stream.add_chunk(chunks[0])
+        self.assertEqual(list(stream.pop_messages()), [])
+        self.assertEqual(stream.reassembly, [chunks[0]])
+
+        # Feed the second message, which does not wait for the first one.
+        stream.add_chunk(chunks[2])
+        self.assertEqual(list(stream.pop_messages()), [(456, 123, b"baz")])
+        self.assertEqual(stream.reassembly, [chunks[0]])
+
+        # Feed the last fragment of the first message.
+        stream.add_chunk(chunks[1])
+        self.assertEqual(list(stream.pop_messages()), [(456, 123, b"foobar")])
+        self.assertEqual(stream.reassembly, [])
+
     def test_prune_chunks(self) -> None:
         stream = InboundStream()
         factory = ChunkFactory(tsn=100)
@@ -801,6 +822,25 @@ class SctpStreamTest(TestCase):
         self.assertEqual(stream.prune_chunks(103), 3)
         self.assertEqual(stream.reassembly, [])
         self.assertEqual(stream.prune_chunks(103), 0)
+
+    def test_prune_chunks_complete_message(self) -> None:
+        stream = InboundStream()
+        factory = ChunkFactory(tsn=100)
+        chunks = (
+            factory.create([b"foo", b"bar", b"baz"])
+            + factory.create([b"qux", b"quux"])
+            + factory.create([b"corge"])
+        )
+
+        # The first message is missing a fragment, the next two are complete
+        # and wait for it.
+        for i in [0, 2, 3, 4, 5]:
+            stream.add_chunk(chunks[i])
+        self.assertEqual(list(stream.pop_messages()), [])
+
+        # Only the fragments of the first message are pruned.
+        self.assertEqual(stream.prune_chunks(105), 6)
+        self.assertEqual(stream.reassembly, [chunks[3], chunks[4], chunks[5]])
 
     def test_prune_chunks_message_in_progress(self) -> None:
         factory = ChunkFactory(tsn=100)
@@ -3296,6 +3336,34 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(server.state, "closed")
 
     @asynctest
+    async def test_connect_init_ack_lost(self) -> None:
+        """
+        Both endpoints send their INIT again when the INIT ACKs are lost.
+        """
+        # Each endpoint sends its INIT, then loses its INIT ACK.
+        loss_pattern = [False, True] + [False] * 30
+
+        async with client_and_server() as (client, server):
+            client._rto = 0.1
+            set_loss_pattern(client.transport.transport, loss_pattern)
+
+            server._rto = 0.1
+            set_loss_pattern(server.transport.transport, loss_pattern)
+
+            # connect
+            await server.start(client.getCapabilities(), client.port)
+            await client.start(server.getCapabilities(), server.port)
+
+            # check outcome
+            await wait_for_outcome(client, server)
+            self.assertEqual(
+                client._association_state, RTCSctpTransport.State.ESTABLISHED
+            )
+            self.assertEqual(
+                server._association_state, RTCSctpTransport.State.ESTABLISHED
+            )
+
+    @asynctest
     async def test_connect_one_side_initiates(self) -> None:
         for initiator in ["client", "server"]:
             async with client_and_server() as (client, server):
@@ -4804,6 +4872,75 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(client._inbound_stream_last_delivered_tsn, {})
 
     @asynctest
+    async def test_receive_forward_tsn_stranded_message(self) -> None:
+        received = []
+
+        async def mock_receive(stream_id: int, pp_id: int, data: bytes) -> None:
+            received.append((stream_id, pp_id, data))
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 101
+            client._receive = mock_receive  # type: ignore
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+            advertised_rwnd = client._advertised_rwnd
+
+            factory = ChunkFactory(tsn=102)
+            chunks = (
+                factory.create([b"foo", b"bar", b"baz"])
+                + factory.create([b"qux"])
+                + factory.create([b"quux", b"corge"])
+            )
+
+            # The first message is missing a fragment, so the second message
+            # and the start of the third one wait for it.
+            for i in [0, 2, 3, 4]:
+                await client._receive_chunk(chunks[i])
+            self.assertEqual(client._last_received_tsn, 102)
+            self.assertEqual(received, [])
+
+            # The first message is abandoned, so the second one is delivered.
+            chunk = ForwardTsnChunk()
+            chunk.cumulative_tsn = 104
+            chunk.streams = [(456, 0)]
+            await client._receive_chunk(chunk)
+            self.assertEqual(client._last_received_tsn, 106)
+            self.assertEqual(received, [(456, 123, b"qux")])
+            self.assertEqual(client._inbound_streams[456].reassembly, [chunks[4]])
+            received.clear()
+
+            # Receive the last fragment of the third message.
+            await client._receive_chunk(chunks[5])
+            self.assertEqual(received, [(456, 123, b"quuxcorge")])
+            self.assertEqual(client._inbound_streams[456].reassembly, [])
+            self.assertEqual(client._advertised_rwnd, advertised_rwnd)
+
+    @asynctest
+    async def test_receive_forward_tsn_wrap(self) -> None:
+        async with client_standalone() as client:
+            client._last_received_tsn = 4294967293
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+
+            # Receive the two chunks which follow a missing one, as the TSN
+            # wraps around.
+            for tsn in [4294967295, 0]:
+                chunk = DataChunk(flags=SCTP_DATA_FIRST_FRAG | SCTP_DATA_LAST_FRAG)
+                chunk.tsn = tsn
+                chunk.user_data = b"foo"
+                await client._receive_chunk(chunk)
+            self.assertEqual(client._last_received_tsn, 4294967293)
+            self.assertEqual(client._sack_misordered, set([4294967295, 0]))
+
+            # The missing chunk is abandoned, so the cumulative TSN moves past
+            # the chunks received so far.
+            forward_tsn = ForwardTsnChunk()
+            forward_tsn.cumulative_tsn = 4294967294
+            await client._receive_chunk(forward_tsn)
+            self.assertEqual(client._last_received_tsn, 0)
+            self.assertEqual(client._sack_misordered, set())
+
+    @asynctest
     async def test_receive_heartbeat(self) -> None:
         ack = None
 
@@ -5563,6 +5700,26 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(client._sack_misordered, set([6]))
 
     @asynctest
+    async def test_mark_received_tsn_wrap(self) -> None:
+        async with client_standalone() as client:
+            client._last_received_tsn = 4294967293
+
+            # receive 0
+            self.assertFalse(client._mark_received(0))
+            self.assertEqual(client._last_received_tsn, 4294967293)
+            self.assertEqual(client._sack_misordered, set([0]))
+
+            # receive 4294967295
+            self.assertFalse(client._mark_received(4294967295))
+            self.assertEqual(client._last_received_tsn, 4294967293)
+            self.assertEqual(client._sack_misordered, set([4294967295, 0]))
+
+            # receive 4294967294
+            self.assertFalse(client._mark_received(4294967294))
+            self.assertEqual(client._last_received_tsn, 0)
+            self.assertEqual(client._sack_misordered, set())
+
+    @asynctest
     async def test_send_sack(self) -> None:
         sack = None
 
@@ -5619,6 +5776,25 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(sack.duplicates, [])
             self.assertEqual(sack.gaps, [(2, 3), (5, 5)])
             self.assertEqual(sack.cumulative_tsn, 12)
+
+    @asynctest
+    async def test_send_sack_with_gaps_tsn_wrap(self) -> None:
+        sack = None
+
+        async def mock_send_chunk(chunk: SackChunk) -> None:
+            nonlocal sack
+            sack = chunk
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 4294967293
+            client._sack_misordered = {4294967295, 0, 2}
+            client._send_chunk = mock_send_chunk  # type: ignore
+
+            await client._send_sack()
+            self.assertIsNotNone(sack)
+            self.assertEqual(sack.duplicates, [])
+            self.assertEqual(sack.gaps, [(2, 3), (5, 5)])
+            self.assertEqual(sack.cumulative_tsn, 4294967293)
 
     @asynctest
     async def test_send_data(self) -> None:

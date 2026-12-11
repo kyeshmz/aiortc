@@ -613,8 +613,9 @@ class InboundStream:
                 if ordered:
                     break
                 else:
+                    # An unordered message does not wait for the incomplete one
+                    # before it, so this chunk may start one (RFC 9260 section 6.6).
                     start_pos = None
-                    pos += 1
                     continue
 
             if chunk.flags & SCTP_DATA_LAST_FRAG:
@@ -639,11 +640,11 @@ class InboundStream:
 
     def prune_chunks(self, tsn: int) -> int:
         """
-        Prune chunks up to the given TSN.
+        Prune the partially reassembled messages up to the given TSN.
 
-        A message whose fragments are received up to the given TSN and continue
-        after it is kept, as it is not missing any TSN up to the given TSN
-        (RFC 3758 section 3.6).
+        A complete message is kept, as is a message whose fragments are
+        received up to the given TSN and continue after it: neither is missing
+        any TSN up to the given TSN (RFC 3758 section 3.6).
         """
         pos = -1
         for i, chunk in enumerate(self.reassembly):
@@ -670,8 +671,24 @@ class InboundStream:
                     break
                 expected_tsn = tsn_minus_one(expected_tsn)
 
-        size = sum(len(chunk.user_data) for chunk in self.reassembly[:start])
-        self.reassembly = self.reassembly[start:]
+        # A complete message is waiting for its turn to be delivered.
+        complete: list[DataChunk] = []
+        fragments: list[DataChunk] = []
+        for chunk in self.reassembly[:start]:
+            if chunk.flags & SCTP_DATA_FIRST_FRAG:
+                fragments = [chunk]
+            elif fragments and chunk.tsn == tsn_plus_one(fragments[-1].tsn):
+                fragments.append(chunk)
+            else:
+                fragments = []
+            if fragments and chunk.flags & SCTP_DATA_LAST_FRAG:
+                complete += fragments
+                fragments = []
+
+        size = sum(len(chunk.user_data) for chunk in self.reassembly[:start]) - sum(
+            len(chunk.user_data) for chunk in complete
+        )
+        self.reassembly = complete + self.reassembly[start:]
         return size
 
 
@@ -1078,7 +1095,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
         # consolidate misordered entries
         self._sack_misordered.add(tsn)
-        for tsn in sorted(self._sack_misordered):
+        for tsn in self._misordered_tsns():
             if tsn == tsn_plus_one(self._last_received_tsn):
                 self._last_received_tsn = tsn
             else:
@@ -1091,6 +1108,16 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         self._sack_duplicates = list(filter(is_obsolete, self._sack_duplicates))
         self._sack_misordered = set(filter(is_obsolete, self._sack_misordered))
         return False
+
+    def _misordered_tsns(self) -> list[int]:
+        """
+        Return the TSNs received out of order, sorted by how far they are past
+        the cumulative TSN, as TSNs wrap around (RFC 9260 section 1.6).
+        """
+        return sorted(
+            self._sack_misordered,
+            key=lambda tsn: (tsn - self._last_received_tsn) % SCTP_TSN_MODULO,
+        )
 
     async def _receive(self, stream_id: int, pp_id: int, data: bytes) -> None:
         """
@@ -1342,7 +1369,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         # advance cumulative TSN
         self._last_received_tsn = chunk.cumulative_tsn
         self._sack_misordered = set(filter(is_obsolete, self._sack_misordered))
-        for tsn in sorted(self._sack_misordered):
+        for tsn in self._misordered_tsns():
             if tsn == tsn_plus_one(self._last_received_tsn):
                 self._last_received_tsn = tsn
             else:
@@ -1351,6 +1378,13 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         # filter out obsolete entries
         self._sack_duplicates = list(filter(is_obsolete, self._sack_duplicates))
         self._sack_misordered = set(filter(is_obsolete, self._sack_misordered))
+
+        # Prune the messages which can no longer be reassembled first, as they
+        # would hold back the delivery of the messages which follow them.
+        for stream_id, inbound_stream in self._inbound_streams.items():
+            self._advertised_rwnd += inbound_stream.prune_chunks(
+                self._last_received_tsn
+            )
 
         # update reassembly
         for stream_id, stream_seq in chunk.streams:
@@ -1373,12 +1407,6 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             for message in inbound_stream.pop_messages(self._record_inbound_delivery):
                 self._advertised_rwnd += len(message[2])
                 await self._receive(*message)
-
-        # prune obsolete chunks
-        for stream_id, inbound_stream in self._inbound_streams.items():
-            self._advertised_rwnd += inbound_stream.prune_chunks(
-                self._last_received_tsn
-            )
 
         await self._reset_deferred_streams()
 
@@ -1689,6 +1717,11 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
         The packet carries the peer's verification tag unless another is given.
         """
+        # An INIT carries a verification tag of 0, including when it is sent
+        # again after the peer's tag is known (RFC 9260 section 8.5.1).
+        if isinstance(chunk, InitChunk):
+            verification_tag = 0
+
         self.__log_debug("> %s", chunk)
         await self.__transport._send_data(
             serialize_packet(
@@ -1721,7 +1754,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         """
         gaps: list[list[int]] = []
         gap_next = None
-        for tsn in sorted(self._sack_misordered):
+        for tsn in self._misordered_tsns():
             pos = (tsn - self._last_received_tsn) % SCTP_TSN_MODULO
             if tsn == gap_next:
                 gaps[-1][1] = pos
