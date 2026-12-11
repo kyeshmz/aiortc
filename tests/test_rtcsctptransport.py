@@ -2374,6 +2374,31 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(client._advertised_rwnd, advertised_rwnd)
 
     @asynctest
+    async def test_receive_forward_tsn_wrap(self) -> None:
+        async with client_standalone() as client:
+            client._last_received_tsn = 4294967293
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+
+            # Receive the two chunks which follow a missing one, as the TSN
+            # wraps around.
+            for tsn in [4294967295, 0]:
+                chunk = DataChunk(flags=SCTP_DATA_FIRST_FRAG | SCTP_DATA_LAST_FRAG)
+                chunk.tsn = tsn
+                chunk.user_data = b"foo"
+                await client._receive_chunk(chunk)
+            self.assertEqual(client._last_received_tsn, 4294967293)
+            self.assertEqual(client._sack_misordered, set([4294967295, 0]))
+
+            # The missing chunk is abandoned, so the cumulative TSN moves past
+            # the chunks received so far.
+            forward_tsn = ForwardTsnChunk()
+            forward_tsn.cumulative_tsn = 4294967294
+            await client._receive_chunk(forward_tsn)
+            self.assertEqual(client._last_received_tsn, 0)
+            self.assertEqual(client._sack_misordered, set())
+
+    @asynctest
     async def test_receive_heartbeat(self) -> None:
         ack = None
 
@@ -3121,6 +3146,26 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(client._sack_misordered, set([6]))
 
     @asynctest
+    async def test_mark_received_tsn_wrap(self) -> None:
+        async with client_standalone() as client:
+            client._last_received_tsn = 4294967293
+
+            # receive 0
+            self.assertFalse(client._mark_received(0))
+            self.assertEqual(client._last_received_tsn, 4294967293)
+            self.assertEqual(client._sack_misordered, set([0]))
+
+            # receive 4294967295
+            self.assertFalse(client._mark_received(4294967295))
+            self.assertEqual(client._last_received_tsn, 4294967293)
+            self.assertEqual(client._sack_misordered, set([4294967295, 0]))
+
+            # receive 4294967294
+            self.assertFalse(client._mark_received(4294967294))
+            self.assertEqual(client._last_received_tsn, 0)
+            self.assertEqual(client._sack_misordered, set())
+
+    @asynctest
     async def test_send_sack(self) -> None:
         sack = None
 
@@ -3177,6 +3222,25 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(sack.duplicates, [])
             self.assertEqual(sack.gaps, [(2, 3), (5, 5)])
             self.assertEqual(sack.cumulative_tsn, 12)
+
+    @asynctest
+    async def test_send_sack_with_gaps_tsn_wrap(self) -> None:
+        sack = None
+
+        async def mock_send_chunk(chunk: SackChunk) -> None:
+            nonlocal sack
+            sack = chunk
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 4294967293
+            client._sack_misordered = {4294967295, 0, 2}
+            client._send_chunk = mock_send_chunk  # type: ignore
+
+            await client._send_sack()
+            self.assertIsNotNone(sack)
+            self.assertEqual(sack.duplicates, [])
+            self.assertEqual(sack.gaps, [(2, 3), (5, 5)])
+            self.assertEqual(sack.cumulative_tsn, 4294967293)
 
     @asynctest
     async def test_send_data(self) -> None:

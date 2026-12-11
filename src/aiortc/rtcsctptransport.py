@@ -1063,7 +1063,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
         # consolidate misordered entries
         self._sack_misordered.add(tsn)
-        for tsn in sorted(self._sack_misordered):
+        for tsn in self._misordered_tsns():
             if tsn == tsn_plus_one(self._last_received_tsn):
                 self._last_received_tsn = tsn
             else:
@@ -1076,6 +1076,16 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         self._sack_duplicates = list(filter(is_obsolete, self._sack_duplicates))
         self._sack_misordered = set(filter(is_obsolete, self._sack_misordered))
         return False
+
+    def _misordered_tsns(self) -> list[int]:
+        """
+        Return the TSNs received out of order, sorted by how far they are past
+        the cumulative TSN, as TSNs wrap around (RFC 9260 section 1.6).
+        """
+        return sorted(
+            self._sack_misordered,
+            key=lambda tsn: (tsn - self._last_received_tsn) % SCTP_TSN_MODULO,
+        )
 
     async def _receive(self, stream_id: int, pp_id: int, data: bytes) -> None:
         """
@@ -1305,7 +1315,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         # advance cumulative TSN
         self._last_received_tsn = chunk.cumulative_tsn
         self._sack_misordered = set(filter(is_obsolete, self._sack_misordered))
-        for tsn in sorted(self._sack_misordered):
+        for tsn in self._misordered_tsns():
             if tsn == tsn_plus_one(self._last_received_tsn):
                 self._last_received_tsn = tsn
             else:
@@ -1664,7 +1674,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         """
         gaps: list[list[int]] = []
         gap_next = None
-        for tsn in sorted(self._sack_misordered):
+        for tsn in self._misordered_tsns():
             pos = (tsn - self._last_received_tsn) % SCTP_TSN_MODULO
             if tsn == gap_next:
                 gaps[-1][1] = pos
