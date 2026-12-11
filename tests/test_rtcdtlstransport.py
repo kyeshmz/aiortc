@@ -686,6 +686,26 @@ class RTCDtlsTransportTest(TestCase):
         await session2.stop()
 
     @asynctest
+    async def test_handshake_error_disconnect(self) -> None:
+        transport1, transport2 = dummy_ice_transport_pair()
+
+        certificate1 = RTCCertificate.generateCertificate()
+        session1 = RTCDtlsTransport(transport1, [certificate1])
+
+        certificate2 = RTCCertificate.generateCertificate()
+        session2 = RTCDtlsTransport(transport2, [certificate2])
+
+        # The connection breaks while the client waits for the server.
+        start2 = asyncio.ensure_future(session2.start(session1.getLocalParameters()))
+        await asyncio.sleep(0.1)
+        await transport2.stop()
+        await start2
+        self.assertEqual(session2.state, "failed")
+
+        await session1.stop()
+        await session2.stop()
+
+    @asynctest
     async def test_handshake_error_no_common_srtp_profile(self) -> None:
         transport1, transport2 = dummy_ice_transport_pair()
 
@@ -786,6 +806,40 @@ class RTCDtlsTransportTest(TestCase):
 
         await session1.stop()
         await session2.stop()
+
+    @asynctest
+    async def test_stop_during_handshake(self) -> None:
+        transport1, transport2 = dummy_ice_transport_pair()
+
+        certificate1 = RTCCertificate.generateCertificate()
+        session1 = RTCDtlsTransport(transport1, [certificate1])
+
+        certificate2 = RTCCertificate.generateCertificate()
+        session2 = RTCDtlsTransport(transport2, [certificate2])
+
+        # The client sends its first flight, then is stopped before the server
+        # answers.
+        start2 = asyncio.ensure_future(session2.start(session1.getLocalParameters()))
+        await asyncio.sleep(0.1)
+        self.assertEqual(session2.state, "connecting")
+        await session2.stop()
+        self.assertEqual(session2.state, "closed")
+
+        # The server answers, but the client does not go on with the handshake.
+        start1 = asyncio.ensure_future(session1.start(session2.getLocalParameters()))
+        await asyncio.sleep(0.1)
+        self.assertTrue(start2.done())
+        self.assertEqual(session1.state, "connecting")
+        self.assertEqual(session2.state, "closed")
+
+        # The server is stopped too, and stays closed once its connection breaks.
+        await session1.stop()
+        self.assertEqual(session1.state, "closed")
+        await transport1.stop()
+        await start1
+        self.assertEqual(session1.state, "closed")
+
+        await transport2.stop()
 
 
 class RtpRouterTest(TestCase):

@@ -815,6 +815,10 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         """
         # check state is valid
         self.__assertNotClosed()
+        if self.signalingState not in ["stable", "have-local-offer"]:
+            raise InvalidStateError(
+                f'Cannot create offer in signaling state "{self.signalingState}"'
+            )
 
         # Draft offers must leave the active RTP parameters alone.
         offer_codecs = {
@@ -1145,16 +1149,20 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         for i, media in enumerate(description.media):
             self.__seenMids.add(media.rtp.muxId)
             if media.kind in ["audio", "video"]:
-                # Find the transceiver, but do not give a rejected "m=" section
-                # one which has no MID yet.
+                # Find the transceiver of the "m=" section, or else the first one
+                # which has no MID yet and is not stopped (RFC 9429 section 5.10).
+                # A rejected "m=" section is not given one.
                 rejected = is_rejected(media)
                 transceiver = None
                 for t in self.__transceivers:
-                    if t.kind == media.kind and (
-                        t.mid == media.rtp.muxId or (t.mid is None and not rejected)
-                    ):
+                    if t.kind == media.kind and t.mid == media.rtp.muxId:
                         transceiver = t
                         break
+                if transceiver is None and not rejected:
+                    for t in self.__transceivers:
+                        if t.kind == media.kind and t.mid is None and not t.stopped:
+                            transceiver = t
+                            break
                 if transceiver is None:
                     transceiver = self.__createTransceiver(
                         direction="recvonly", kind=media.kind
