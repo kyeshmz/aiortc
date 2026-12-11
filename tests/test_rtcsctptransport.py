@@ -748,6 +748,25 @@ class SctpStreamTest(TestCase):
         self.assertEqual(stream.reassembly, [chunks[2]])
         self.assertEqual(stream.sequence_number, 2)
 
+    def test_prune_chunks_complete_message(self) -> None:
+        stream = InboundStream()
+        factory = ChunkFactory(tsn=100)
+        chunks = (
+            factory.create([b"foo", b"bar", b"baz"])
+            + factory.create([b"qux", b"quux"])
+            + factory.create([b"corge"])
+        )
+
+        # The first message is missing a fragment, the next two are complete
+        # and wait for it.
+        for i in [0, 2, 3, 4, 5]:
+            stream.add_chunk(chunks[i])
+        self.assertEqual(list(stream.pop_messages()), [])
+
+        # Only the fragments of the first message are pruned.
+        self.assertEqual(stream.prune_chunks(105), 6)
+        self.assertEqual(stream.reassembly, [chunks[3], chunks[4], chunks[5]])
+
     def test_prune_chunks_message_in_progress(self) -> None:
         factory = ChunkFactory(tsn=100)
         chunks = factory.create([b"foo", b"bar", b"baz", b"qux"])
@@ -2309,6 +2328,50 @@ class RTCSctpTransportTest(TestCase):
             # The third message is delivered.
             await client._receive_chunk(chunks[2])
             self.assertEqual(received, [(456, 123, b"baz")])
+
+    @asynctest
+    async def test_receive_forward_tsn_stranded_message(self) -> None:
+        received = []
+
+        async def mock_receive(stream_id: int, pp_id: int, data: bytes) -> None:
+            received.append((stream_id, pp_id, data))
+
+        async with client_standalone() as client:
+            client._last_received_tsn = 101
+            client._receive = mock_receive  # type: ignore
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._set_state(RTCSctpTransport.State.ESTABLISHED)
+            advertised_rwnd = client._advertised_rwnd
+
+            factory = ChunkFactory(tsn=102)
+            chunks = (
+                factory.create([b"foo", b"bar", b"baz"])
+                + factory.create([b"qux"])
+                + factory.create([b"quux", b"corge"])
+            )
+
+            # The first message is missing a fragment, so the second message
+            # and the start of the third one wait for it.
+            for i in [0, 2, 3, 4]:
+                await client._receive_chunk(chunks[i])
+            self.assertEqual(client._last_received_tsn, 102)
+            self.assertEqual(received, [])
+
+            # The first message is abandoned, so the second one is delivered.
+            chunk = ForwardTsnChunk()
+            chunk.cumulative_tsn = 104
+            chunk.streams = [(456, 0)]
+            await client._receive_chunk(chunk)
+            self.assertEqual(client._last_received_tsn, 106)
+            self.assertEqual(received, [(456, 123, b"qux")])
+            self.assertEqual(client._inbound_streams[456].reassembly, [chunks[4]])
+            received.clear()
+
+            # Receive the last fragment of the third message.
+            await client._receive_chunk(chunks[5])
+            self.assertEqual(received, [(456, 123, b"quuxcorge")])
+            self.assertEqual(client._inbound_streams[456].reassembly, [])
+            self.assertEqual(client._advertised_rwnd, advertised_rwnd)
 
     @asynctest
     async def test_receive_heartbeat(self) -> None:
