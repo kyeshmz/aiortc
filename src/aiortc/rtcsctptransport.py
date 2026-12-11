@@ -600,8 +600,9 @@ class InboundStream:
                 if ordered:
                     break
                 else:
+                    # An unordered message does not wait for the incomplete one
+                    # before it, so this chunk may start one (RFC 9260 section 6.6).
                     start_pos = None
-                    pos += 1
                     continue
 
             if chunk.flags & SCTP_DATA_LAST_FRAG:

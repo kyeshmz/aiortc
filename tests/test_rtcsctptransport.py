@@ -707,6 +707,27 @@ class SctpStreamTest(TestCase):
         self.assertEqual(stream.reassembly, [])
         self.assertEqual(stream.sequence_number, 0)
 
+    def test_unordered_after_incomplete_message(self) -> None:
+        stream = InboundStream()
+        chunks = self.factory.create(
+            [b"foo", b"bar"], ordered=False
+        ) + self.factory.create([b"baz"], ordered=False)
+
+        # Feed the first fragment of the first message.
+        stream.add_chunk(chunks[0])
+        self.assertEqual(list(stream.pop_messages()), [])
+        self.assertEqual(stream.reassembly, [chunks[0]])
+
+        # Feed the second message, which does not wait for the first one.
+        stream.add_chunk(chunks[2])
+        self.assertEqual(list(stream.pop_messages()), [(456, 123, b"baz")])
+        self.assertEqual(stream.reassembly, [chunks[0]])
+
+        # Feed the last fragment of the first message.
+        stream.add_chunk(chunks[1])
+        self.assertEqual(list(stream.pop_messages()), [(456, 123, b"foobar")])
+        self.assertEqual(stream.reassembly, [])
+
     def test_prune_chunks(self) -> None:
         stream = InboundStream()
         factory = ChunkFactory(tsn=100)
