@@ -50,10 +50,11 @@ create an offer or answer:
        [c for c in codecs if c.mimeType in ("video/H265", "video/rtx")]
    )
 
-This selection requires HEVC. Negotiation fails if the other endpoint has no
-compatible HEVC codec. To allow fallback, append the VP8 and H.264 capabilities
-after the HEVC and RTX capabilities instead of excluding them. Keep the existing
-SDP signaling and ICE candidate exchange in your application.
+This selection requires HEVC for the video track. If the answerer finds no
+compatible codec, the answer can reject that video section while other media
+continue to negotiate. To allow fallback, append the VP8 and H.264 capabilities
+after the HEVC and RTX capabilities. Keep the existing SDP signaling and ICE
+candidate exchange in your application.
 
 For a receiving-only connection, call ``pc.addTransceiver("video",
 direction="recvonly")`` and set its codec preferences before you create an offer.
@@ -137,16 +138,17 @@ From a source checkout with the development dependencies installed, run:
 
 .. code-block:: console
 
-   python -m pip install -e '.[dev]'
+   python -m pip install -e . -r requirements/test.txt
    python -m unittest tests.test_h265 tests.test_h265_peerconnection -v
 
 These tests cover malformed RTP payloads, payload size limits, Annex-B
 reconstruction, codec roundtrips, keyframes, bitrate and resolution changes,
 SDP rejection and level negotiation, and decoded video over H.265-only peer
 connections. They verify recovery of a lost RTP fragment through RTX, an RTCP
-keyframe request, and delivery of the final picture. They also relay complete
-compressed MP4 and MPEG-TS clips from ``MediaPlayer(decode=False)`` to two
-receivers without invoking the raw-frame encoder.
+keyframe request, recovery at a keyframe after an unrecoverable loss, and delivery
+of the final picture. They also relay complete compressed MP4 and MPEG-TS clips
+from ``MediaPlayer(decode=False)`` to two receivers without invoking the raw-frame
+encoder and verify that timestamps stay continuous when those clips loop.
 
 Protocol references
 -------------------

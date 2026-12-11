@@ -159,6 +159,15 @@ def h265_depayload(payload: bytes) -> bytes:
     return H265PayloadDescriptor.parse(payload)[1]
 
 
+def h265_is_keyframe(data: bytes) -> bool:
+    # HEVC IRAP NAL unit types are 16 to 23 (RFC 7798 section 3.1.1).
+    try:
+        units = H265Encoder._split_bitstream(data)
+        return any(16 <= _nal_type(unit) <= 23 for unit in units)
+    except ValueError:
+        return False
+
+
 class H265Decoder(Decoder):
     def __init__(self) -> None:
         codec = av.CodecContext.create("hevc", "r")
@@ -349,6 +358,11 @@ class H265Encoder(Encoder):
             # FFmpeg takes ownership of the packet submitted to the filter.
             data = b"".join(bytes(p) for p in bitstream_filter.filter(av.Packet(data)))
         return self._packetize(self._split_bitstream(data)), timestamp
+
+    def reset(self) -> None:
+        self.codec = None
+        self._frame_graph = None
+        self._frame_format = None
 
     @property
     def target_bitrate(self) -> int:

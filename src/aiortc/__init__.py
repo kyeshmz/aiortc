@@ -8,7 +8,12 @@ from .mediastreams import (
     MediaStreamTrack,
     VideoStreamTrack,
 )
-from .rtcconfiguration import RTCBundlePolicy, RTCConfiguration, RTCIceServer
+from .rtcconfiguration import (
+    RTCBundlePolicy,
+    RTCConfiguration,
+    RTCIceServer,
+    RTCIceTransportPolicy,
+)
 from .rtcdatachannel import RTCDataChannel, RTCDataChannelParameters
 from .rtcdtlstransport import (
     RTCCertificate,
@@ -42,6 +47,8 @@ from .rtcrtptransceiver import RTCRtpTransceiver
 from .rtcsctptransport import RTCSctpCapabilities, RTCSctpTransport
 from .rtcsessiondescription import RTCSessionDescription
 from .stats import (
+    RTCIceCandidatePairStats,
+    RTCIceCandidateStats,
     RTCInboundRtpStreamStats,
     RTCOutboundRtpStreamStats,
     RTCRemoteInboundRtpStreamStats,
@@ -50,7 +57,7 @@ from .stats import (
     RTCTransportStats,
 )
 
-__version__ = "1.15.0"
+__version__ = "1.17.2"
 
 # Set default logging handler to avoid "No handler found" warnings.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
@@ -70,10 +77,13 @@ __all__ = [
     "RTCDtlsParameters",
     "RTCDtlsTransport",
     "RTCIceCandidate",
+    "RTCIceCandidatePairStats",
+    "RTCIceCandidateStats",
     "RTCIceGatherer",
     "RTCIceParameters",
     "RTCIceServer",
     "RTCIceTransport",
+    "RTCIceTransportPolicy",
     "RTCInboundRtpStreamStats",
     "RTCOutboundRtpStreamStats",
     "RTCPeerConnection",

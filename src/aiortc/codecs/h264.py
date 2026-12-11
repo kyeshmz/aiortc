@@ -1,5 +1,4 @@
 import fractions
-import logging
 import math
 from collections.abc import Iterable, Iterator, Sequence
 from itertools import tee
@@ -15,8 +14,6 @@ from ..jitterbuffer import JitterFrame
 from ..mediastreams import VIDEO_TIME_BASE, convert_timebase
 from .base import Decoder, Encoder
 
-logger = logging.getLogger(__name__)
-
 DEFAULT_BITRATE = 1000000  # 1 Mbps
 MIN_BITRATE = 500000  # 500 kbps
 MAX_BITRATE = 3000000  # 3 Mbps
@@ -25,6 +22,7 @@ MAX_FRAME_RATE = 30
 PACKET_MAX = 1300
 
 NAL_TYPE_FU_A = 28
+NAL_TYPE_IDR = 5
 NAL_TYPE_STAP_A = 24
 
 NAL_HEADER_SIZE = 1
@@ -109,16 +107,10 @@ class H264Decoder(Decoder):
         self.codec = av.CodecContext.create("h264", "r")
 
     def decode(self, encoded_frame: JitterFrame) -> list[Frame]:
-        try:
-            packet = av.Packet(encoded_frame.data)
-            packet.pts = encoded_frame.timestamp
-            packet.time_base = VIDEO_TIME_BASE
-            return cast(list[Frame], self.codec.decode(packet))
-        except av.FFmpegError as e:
-            logger.warning(
-                "H264Decoder() failed to decode, skipping package: " + str(e)
-            )
-            return []
+        packet = av.Packet(encoded_frame.data)
+        packet.pts = encoded_frame.timestamp
+        packet.time_base = VIDEO_TIME_BASE
+        return cast(list[Frame], self.codec.decode(packet))
 
 
 class H264Encoder(Encoder):
@@ -251,19 +243,17 @@ class H264Encoder(Encoder):
         if self.codec and (
             frame.width != self.codec.width
             or frame.height != self.codec.height
-            # we only adjust bitrate if it changes by over 10%
+            # We only adjust bitrate if it changes by over 10%.
             or abs(self.target_bitrate - self.codec.bit_rate) / self.codec.bit_rate
             > 0.1
         ):
-            self.buffer_data = b""
-            self.buffer_pts = None
-            self.codec = None
+            self.reset()
 
         if force_keyframe:
-            # force a complete image
+            # Force a complete image.
             frame.pict_type = av.video.frame.PictureType.I
         else:
-            # reset the picture type, otherwise no B-frames are produced
+            # Reset the picture type, otherwise no B-frames are produced.
             frame.pict_type = av.video.frame.PictureType.NONE
 
         if self.codec is None:
@@ -301,6 +291,11 @@ class H264Encoder(Encoder):
         timestamp = convert_timebase(packet.pts, packet.time_base, VIDEO_TIME_BASE)
         return self._packetize(packages), timestamp
 
+    def reset(self) -> None:
+        self.buffer_data = b""
+        self.buffer_pts = None
+        self.codec = None
+
     @property
     def target_bitrate(self) -> int:
         """
@@ -317,3 +312,10 @@ class H264Encoder(Encoder):
 def h264_depayload(payload: bytes) -> bytes:
     descriptor, data = H264PayloadDescriptor.parse(payload)
     return data
+
+
+def h264_is_keyframe(data: bytes) -> bool:
+    return any(
+        nalu and nalu[0] & 0x1F == NAL_TYPE_IDR
+        for nalu in data.split(bytes([0, 0, 0, 1]))
+    )

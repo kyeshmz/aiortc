@@ -19,6 +19,8 @@ Bug reports, patches and suggestions are welcome!
 
 Please open an issue_ or send a `pull request`_.
 
+Before contributing code, please read the `contributing guidelines`_.
+
 Feedback about the examples or documentation are especially valuable as they
 make ``aiortc`` accessible to a wider audience.
 
@@ -28,6 +30,7 @@ requires a proper investment in automated testing.
 
 .. _issue: https://github.com/aiortc/aiortc/issues/new
 .. _pull request: https://github.com/aiortc/aiortc/compare/
+.. _contributing guidelines: https://github.com/aiortc/aiortc/blob/main/CONTRIBUTING.md
 
 Measure full test coverage
 --------------------------
@@ -48,8 +51,8 @@ interpreter paths with your environment paths.
    PY311=/absolute/path/to/python3.11
    PY314=/absolute/path/to/python3.14
    export PYTHONPATH="$PWD/src"
-   "$PY311" -m pip install '.[dev]'
-   "$PY314" -m pip install '.[dev]'
+   "$PY311" -m pip install . -r requirements/test.txt
+   "$PY314" -m pip install . -r requirements/test.txt
    "$PY311" - <<'PY'
    import sys
    from pathlib import Path
@@ -129,11 +132,11 @@ An individual runtime must pass every test, but it need not reach 100% alone.
 Run the suites sequentially because signaling tests share a port and socket
 path. Do not combine data from different revisions or simulate Python versions.
 
-The existing coverage policy excludes 11 lines marked ``pragma: no cover``.
-This gate does not change those exclusions or omit any package source files.
-Coverage measures Python statements and branches, not native code in PyAV,
-FFmpeg, cryptography, or other dependencies. If a supported-input invariant
-makes code unreachable, prove the invariant before removing the dead code.
+The gate respects existing ``pragma: no cover`` annotations and includes every
+package source file. Coverage measures Python statements and branches, not
+native code in PyAV, FFmpeg, cryptography, or other dependencies. If a
+supported-input invariant makes code unreachable, prove it before removing
+the dead code.
 Do not lower the denominator by deleting tests, narrowing discovery, adding
 exclusions or skips, or removing reachable behavior.
 

@@ -9,10 +9,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Optional
 
+import av
 from av.frame import Frame
 
 from . import clock
-from .codecs import depayload, get_capabilities, get_decoder, is_rtx
+from .codecs import depayload, get_capabilities, get_decoder, is_keyframe, is_rtx
 from .exceptions import InvalidStateError
 from .jitterbuffer import JitterBuffer
 from .mediastreams import MediaStreamError, MediaStreamTrack
@@ -34,6 +35,7 @@ from .rtp import (
     RtcpReceiverInfo,
     RtcpRrPacket,
     RtcpRtpfbPacket,
+    RtcpSdesPacket,
     RtcpSrPacket,
     RtpPacket,
     clamp_packets_lost,
@@ -49,9 +51,19 @@ from .utils import uint16_add, uint16_gt, uint32_add
 
 logger = logging.getLogger(__name__)
 
+# Minimum interval between PLIs. Sending one for every undecodable frame leads to
+# many keyframes, which are large (RFC 4585 section 6.3.1), and hence low quality.
+# Ideally this would be based on the RTT and frame rate, but a receiver does not
+# know the RTT without RRTR (RFC 3611 section 4.4). 200 ms is a good practical
+# value, also used by libwebrtc.
+PLI_INTERVAL = 0.2
+
 
 def decoder_worker(
-    loop: asyncio.AbstractEventLoop, input_q: queue.Queue, output_q: asyncio.Queue
+    loop: asyncio.AbstractEventLoop,
+    input_q: queue.Queue,
+    output_q: asyncio.Queue,
+    decode_error: threading.Event,
 ) -> None:
     codec_name = None
     decoder = None
@@ -68,7 +80,21 @@ def decoder_worker(
             decoder = get_decoder(codec)
             codec_name = codec.name
 
-        for frame in decoder.decode(encoded_frame):
+        try:
+            frames = decoder.decode(encoded_frame)
+        except av.FFmpegError as exc:
+            # Keep the decoder state: resetting it would make every frame
+            # fail to decode until the next keyframe.
+            logger.warning(
+                "RTCRtpReceiver(%s) failed to decode %s frame: %s",
+                codec.mimeType.split("/")[0],
+                codec.name,
+                exc,
+            )
+            decode_error.set()
+            continue
+
+        for frame in frames:
             # pass the decoded frame to the track
             asyncio.run_coroutine_threadsafe(output_q.put(frame), loop)
 
@@ -125,15 +151,23 @@ class StreamStatistics:
         self.base_seq: Optional[int] = None
         self.max_seq: Optional[int] = None
         self.cycles = 0
+        self.bytes_received = 0
         self.packets_received = 0
+        self.heard_since_report = False
 
-        # jitter
+        # Retransmissions and NACKs are counted for stats, not RTCP reports.
+        self.frames_dropped = 0
+        self.nack_count = 0
+        self.retransmitted_bytes_received = 0
+        self.retransmitted_packets_received = 0
+
+        # Interarrival jitter (RFC 3550 section 6.4.1).
         self._clockrate = clockrate
         self._jitter_q4 = 0
         self._last_arrival: Optional[int] = None
         self._last_timestamp: Optional[int] = None
 
-        # fraction lost
+        # Fraction lost (RFC 3550 section 6.4.1).
         self._expected_prior = 0
         self._received_prior = 0
 
@@ -141,13 +175,15 @@ class StreamStatistics:
         in_order = self.max_seq is None or uint16_gt(
             packet.sequence_number, self.max_seq
         )
+        self.bytes_received += len(packet.payload)
+        self.heard_since_report = True
         self.packets_received += 1
 
         if self.base_seq is None:
             self.base_seq = packet.sequence_number
 
         if in_order:
-            arrival = int(time.time() * self._clockrate)
+            arrival = int(time.monotonic() * self._clockrate)
 
             if self.max_seq is not None and packet.sequence_number < self.max_seq:
                 self.cycles += 1 << 16
@@ -268,11 +304,14 @@ class RTCRtpReceiver:
             raise InvalidStateError
 
         self._enabled = True
-        self.__active_ssrc: dict[int, datetime.datetime] = {}
+        self.__active_ssrc: dict[int, tuple[float, datetime.datetime]] = {}
         self.__codecs: dict[int, RTCRtpCodecParameters] = {}
+        self.__decoder_error = threading.Event()
         self.__decoder_queue: queue.Queue = queue.Queue()
         self.__decoder_thread: Optional[threading.Thread] = None
+        self.__keyframe_required = kind == "video"
         self.__kind = kind
+        self.__last_pli: Optional[float] = None
         if kind == "audio":
             self.__jitter_buffer = JitterBuffer(capacity=16, prefetch=4)
             self.__nack_generator = None
@@ -281,7 +320,6 @@ class RTCRtpReceiver:
             self.__jitter_buffer = JitterBuffer(capacity=512, is_video=True)
             self.__nack_generator = NackGenerator()
             self.__remote_bitrate_estimator = RemoteBitrateEstimator()
-        self.__receive_parameters: Optional[RTCRtpReceiveParameters] = None
         self._track: Optional[RemoteStreamTrack] = None
         self.__rtcp_exited = asyncio.Event()
         self.__rtcp_started = asyncio.Event()
@@ -289,6 +327,9 @@ class RTCRtpReceiver:
         self.__rtx_ssrc: dict[int, int] = {}
         self.__started = False
         self.__stats = RTCStatsReport()
+        # SSRCs are only unique within an RTP session (RFC 3550 section 3), so
+        # stats IDs are scoped to this receiver.
+        self.__stats_id = str(id(self))
         self.__stopped = False
         self.__timestamp_mapper = TimestampMapper()
         self.__transport = transport
@@ -298,6 +339,7 @@ class RTCRtpReceiver:
         self.__lsr: dict[int, int] = {}
         self.__lsr_time: dict[int, float] = {}
         self.__remote_streams: dict[int, StreamStatistics] = {}
+        self.__rtcp_cname: Optional[str] = None
         self.__rtcp_ssrc: Optional[int] = None
 
         # logging
@@ -339,21 +381,42 @@ class RTCRtpReceiver:
         :rtype: :class:`RTCStatsReport`
         """
         for ssrc, stream in self.__remote_streams.items():
+            # RTX streams are not reported separately (webrtc-stats, "inbound-rtp").
+            if ssrc in self.__rtx_ssrc:
+                continue
+
+            # Link the local and remote statistics, once an RTCP SR was received.
+            local_id = self.__stats_object_id("inbound-rtp", ssrc)
+            remote = self.__stats.get(
+                self.__stats_object_id("remote-outbound-rtp", ssrc)
+            )
+            if remote is not None:
+                remote.localId = local_id
+
             self.__stats.add(
                 RTCInboundRtpStreamStats(
                     # RTCStats
                     timestamp=clock.current_datetime(),
                     type="inbound-rtp",
-                    id="inbound-rtp_" + str(id(self)),
+                    id=local_id,
                     # RTCStreamStats
                     ssrc=ssrc,
                     kind=self.__kind,
                     transportId=self.transport._stats_id,
                     # RTCReceivedRtpStreamStats
-                    packetsReceived=stream.packets_received,
+                    packetsReceived=stream.packets_received
+                    + stream.retransmitted_packets_received,
                     packetsLost=stream.packets_lost,
-                    jitter=stream.jitter,
-                    # RTPInboundRtpStreamStats
+                    jitter=stream.jitter / stream._clockrate,
+                    # RTCInboundRtpStreamStats
+                    bytesReceived=stream.bytes_received
+                    + stream.retransmitted_bytes_received,
+                    nackCount=stream.nack_count,
+                    framesDropped=stream.frames_dropped
+                    if self.__kind == "video"
+                    else None,
+                    trackIdentifier=self.track.id,
+                    remoteId=remote.id if remote is not None else None,
                 )
             )
         self.__stats.update(self.transport._get_stats())
@@ -365,10 +428,10 @@ class RTCRtpReceiver:
         Returns a :class:`RTCRtpSynchronizationSource` for each unique SSRC identifier
         received in the last 10 seconds.
         """
-        cutoff = clock.current_datetime() - datetime.timedelta(seconds=10)
+        cutoff = time.monotonic() - 10
         sources = []
-        for source, timestamp in self.__active_ssrc.items():
-            if timestamp >= cutoff:
+        for source, (received_at, timestamp) in self.__active_ssrc.items():
+            if received_at >= cutoff:
                 sources.append(
                     RTCRtpSynchronizationSource(source=source, timestamp=timestamp)
                 )
@@ -380,7 +443,7 @@ class RTCRtpReceiver:
 
         :param parameters: The :class:`RTCRtpParameters` for the receiver.
         """
-        if self.__stopped or parameters == self.__receive_parameters:
+        if self.__stopped:
             return
 
         codecs = {codec.payloadType: codec for codec in parameters.codecs}
@@ -400,9 +463,7 @@ class RTCRtpReceiver:
             if encoding.rtx
         }
 
-        if self.__started:
-            self.__transport._unregister_rtp_receiver(self)
-        else:
+        if not self.__started:
             # start decoder thread
             self.__decoder_thread = threading.Thread(
                 target=decoder_worker,
@@ -411,6 +472,7 @@ class RTCRtpReceiver:
                     asyncio.get_event_loop(),
                     self.__decoder_queue,
                     self._track._queue,
+                    self.__decoder_error,
                 ),
             )
             self.__decoder_thread.start()
@@ -418,8 +480,9 @@ class RTCRtpReceiver:
             self.__rtcp_task = asyncio.ensure_future(self._run_rtcp())
             self.__started = True
 
+        # The routing tables MUST follow a change to the "m=" section's
+        # configuration (RFC 9143 section 9.2).
         self.__transport._register_rtp_receiver(self, parameters)
-        self.__receive_parameters = parameters
 
     def setTransport(self, transport: RTCDtlsTransport) -> None:
         self.__transport = transport
@@ -450,7 +513,7 @@ class RTCRtpReceiver:
                     # RTCStats
                     timestamp=clock.current_datetime(),
                     type="remote-outbound-rtp",
-                    id=f"remote-outbound-rtp_{id(self)}",
+                    id=self.__stats_object_id("remote-outbound-rtp", packet.ssrc),
                     # RTCStreamStats
                     ssrc=packet.ssrc,
                     kind=self.__kind,
@@ -467,7 +530,7 @@ class RTCRtpReceiver:
             self.__lsr[packet.ssrc] = (
                 (packet.sender_info.ntp_timestamp) >> 16
             ) & 0xFFFFFFFF
-            self.__lsr_time[packet.ssrc] = time.time()
+            self.__lsr_time[packet.ssrc] = time.monotonic()
         elif isinstance(packet, RtcpByePacket):
             self.__stop_decoder()
 
@@ -498,10 +561,10 @@ class RTCRtpReceiver:
                         media_ssrc=0,
                         fci=pack_remb_fci(*remb),
                     )
-                    await self._send_rtcp(rtcp_packet)
+                    await self._send_rtcp([rtcp_packet])
 
         # keep track of sources
-        self.__active_ssrc[packet.ssrc] = clock.current_datetime()
+        self.__active_ssrc[packet.ssrc] = (time.monotonic(), clock.current_datetime())
 
         # check the codec is known
         codec = self.__codecs.get(packet.payload_type)
@@ -511,12 +574,12 @@ class RTCRtpReceiver:
             )
             return
 
-        # feed RTCP statistics
+        # Feed the RTCP statistics.
         if packet.ssrc not in self.__remote_streams:
             self.__remote_streams[packet.ssrc] = StreamStatistics(codec.clockRate)
         self.__remote_streams[packet.ssrc].add(packet)
 
-        # unwrap retransmission packet
+        # Unwrap a retransmission packet.
         retransmitted = is_rtx(codec)
         if retransmitted:
             original_ssrc = self.__rtx_ssrc.get(packet.ssrc)
@@ -534,6 +597,13 @@ class RTCRtpReceiver:
 
             packet = unwrap_rtx(packet, payload_type=apt, ssrc=original_ssrc)
             codec = self.__codecs[apt]
+
+            # Retransmissions count towards the media stream's stats (webrtc-stats,
+            # "inbound-rtp"), but not its RTCP statistics (RFC 4588 section 6.2).
+            media_stream = self.__remote_streams.get(original_ssrc)
+            if media_stream is not None:
+                media_stream.retransmitted_packets_received += 1
+                media_stream.retransmitted_bytes_received += len(packet.payload)
 
         if self.__nack_generator is not None:
             if (
@@ -557,37 +627,55 @@ class RTCRtpReceiver:
         # parse codec-specific information
         try:
             if packet.payload:
-                packet._data = depayload(codec, packet.payload)  # type: ignore
+                packet._data = depayload(codec, packet.payload)
             else:
-                packet._data = b""  # type: ignore
+                packet._data = b""
         except ValueError as exc:
             self.__log_debug("x RTP payload parsing failed: %s", exc)
             return
 
-        # try to re-assemble encoded frames
-        pli_flag, encoded_frames = jitter_buffer.add_frames(
+        # Try to re-assemble encoded frames.
+        pli_flag, encoded_frames = jitter_buffer.add(
             packet, retransmitted=retransmitted
         )
-        # check if the PLI should be sent
-        if pli_flag:
-            await self._send_rtcp_pli(packet.ssrc)
 
-        # decode complete encoded frames
+        # Check if a PLI should be sent.
+        if self.__decoder_error.is_set():
+            self.__decoder_error.clear()
+            if self.__kind == "video":
+                # Report the lost picture data to the sender (RFC 4585 section 6.3.1.1).
+                pli_flag = True
+        if pli_flag:
+            self.__keyframe_required = True
+
+        # Until a keyframe arrives, frames reference pictures the decoder lacks.
+        if self.__keyframe_required:
+            dropped = 0
+            for encoded_frame in encoded_frames:
+                if is_keyframe(codec, encoded_frame.data):
+                    self.__keyframe_required = False
+                    break
+                dropped += 1
+            if dropped:
+                encoded_frames = encoded_frames[dropped:]
+                pli_flag = True
+                stream = self.__remote_streams.get(packet.ssrc)
+                if stream is not None:
+                    stream.frames_dropped += dropped
+
+        if pli_flag and self.__keyframe_required:
+            now = time.monotonic()
+            if self.__last_pli is None or now - self.__last_pli >= PLI_INTERVAL:
+                self.__last_pli = now
+                await self._send_rtcp_pli(packet.ssrc)
+
+        # Decode the complete encoded frames.
         if self.__decoder_thread and jitter_buffer is self.__jitter_buffer:
             for encoded_frame in encoded_frames:
                 encoded_frame.timestamp = self.__timestamp_mapper.map(
                     encoded_frame.timestamp
                 )
                 self.__decoder_queue.put((codec, encoded_frame))
-
-    def __reset_video_jitter_buffer(self) -> None:
-        # Complete frames are already queued with their codecs. Only discard
-        # packets whose access units have not been assembled yet.
-        self.__jitter_buffer = JitterBuffer(
-            capacity=self.__jitter_buffer.capacity, is_video=True
-        )
-        self.__nack_generator = NackGenerator()
-        self.__video_payload_type = None
 
     async def _run_rtcp(self) -> None:
         self.__log_debug("- RTCP started")
@@ -599,14 +687,21 @@ class RTCRtpReceiver:
                 # range [0.5, 1.5] times the calculated interval.
                 await asyncio.sleep(0.5 + random.random())
 
-                # RTCP RR
+                # Report sources heard since their last report, 31 at most and in
+                # round-robin order so all of them get reported (RFC 3550 section 6.4).
+                ssrcs = [
+                    ssrc
+                    for ssrc, stream in self.__remote_streams.items()
+                    if stream.heard_since_report
+                ][:31]
                 reports = []
-                for ssrc, stream in self.__remote_streams.items():
+                for ssrc in ssrcs:
+                    stream = self.__remote_streams[ssrc]
                     lsr = 0
                     dlsr = 0
                     if ssrc in self.__lsr:
                         lsr = self.__lsr[ssrc]
-                        delay = time.time() - self.__lsr_time[ssrc]
+                        delay = time.monotonic() - self.__lsr_time[ssrc]
                         if delay > 0 and delay < 65536:
                             dlsr = int(delay * 65536)
 
@@ -622,9 +717,26 @@ class RTCRtpReceiver:
                         )
                     )
 
-                if self.__rtcp_ssrc is not None and reports:
-                    packet = RtcpRrPacket(ssrc=self.__rtcp_ssrc, reports=reports)
-                    await self._send_rtcp(packet)
+                if self.__rtcp_ssrc is not None:
+                    # Mark the sources as reported and move them to the end of the
+                    # dict, so the others come first next time.
+                    for ssrc in ssrcs:
+                        stream = self.__remote_streams.pop(ssrc)
+                        stream.heard_since_report = False
+                        self.__remote_streams[ssrc] = stream
+
+                    # Send an RR even with nothing to report (RFC 3550 section 6.4.2).
+                    packets: list[AnyRtcpPacket] = [
+                        RtcpRrPacket(ssrc=self.__rtcp_ssrc, reports=reports)
+                    ]
+
+                    # Compound packets include an SDES CNAME (RFC 3550 section 6.1).
+                    if self.__rtcp_cname is not None:
+                        packets.append(
+                            RtcpSdesPacket.cname(self.__rtcp_ssrc, self.__rtcp_cname)
+                        )
+
+                    await self._send_rtcp(packets)
 
         except asyncio.CancelledError:
             pass
@@ -632,10 +744,14 @@ class RTCRtpReceiver:
         self.__log_debug("- RTCP finished")
         self.__rtcp_exited.set()
 
-    async def _send_rtcp(self, packet: AnyRtcpPacket) -> None:
-        self.__log_debug("> %s", packet)
+    async def _send_rtcp(self, packets: list[AnyRtcpPacket]) -> None:
+        payload = b""
+        for packet in packets:
+            self.__log_debug("> %s", packet)
+            payload += bytes(packet)
+
         try:
-            await self.transport._send_rtp(bytes(packet))
+            await self.transport._send_rtp(payload)
         except ConnectionError:
             pass
 
@@ -648,7 +764,10 @@ class RTCRtpReceiver:
                 fmt=RTCP_RTPFB_NACK, ssrc=self.__rtcp_ssrc, media_ssrc=media_ssrc
             )
             packet.lost = lost
-            await self._send_rtcp(packet)
+            stream = self.__remote_streams.get(media_ssrc)
+            if stream is not None:
+                stream.nack_count += 1
+            await self._send_rtcp([packet])
 
     async def _send_rtcp_pli(self, media_ssrc: int) -> None:
         """
@@ -658,10 +777,26 @@ class RTCRtpReceiver:
             packet = RtcpPsfbPacket(
                 fmt=RTCP_PSFB_PLI, ssrc=self.__rtcp_ssrc, media_ssrc=media_ssrc
             )
-            await self._send_rtcp(packet)
+            await self._send_rtcp([packet])
+
+    def _set_rtcp_cname(self, cname: str) -> None:
+        self.__rtcp_cname = cname
 
     def _set_rtcp_ssrc(self, ssrc: int) -> None:
         self.__rtcp_ssrc = ssrc
+
+    def __reset_video_jitter_buffer(self) -> None:
+        # Complete frames are already queued with their codecs. Discard unfinished
+        # frames and wait for a keyframe in the new format.
+        self.__jitter_buffer = JitterBuffer(
+            capacity=self.__jitter_buffer.capacity, is_video=True
+        )
+        self.__keyframe_required = True
+        self.__nack_generator = NackGenerator()
+        self.__video_payload_type = None
+
+    def __stats_object_id(self, stats_type: str, ssrc: int) -> str:
+        return f"{stats_type}_{self.__stats_id}_{ssrc}"
 
     def __stop_decoder(self) -> None:
         """

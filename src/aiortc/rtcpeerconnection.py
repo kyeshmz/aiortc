@@ -50,6 +50,30 @@ MEDIA_KINDS = ["audio", "video"]
 logger = logging.getLogger(__name__)
 
 
+def can_start_dtls(dtlsTransport: RTCDtlsTransport) -> bool:
+    """
+    Return whether the DTLS handshake can start.
+
+    A handshake runs once and needs the connection found by ICE, so DTLS must be
+    in "new" and ICE in "completed". If ICE fails, DTLS stays in "new" as it has
+    not started negotiating (W3C WebRTC section 5.5.1).
+    """
+    return dtlsTransport.state == "new" and dtlsTransport.transport.state == "completed"
+
+
+def can_start_ice(iceTransport: RTCIceTransport) -> bool:
+    """
+    Return whether ICE can start.
+
+    The checks use the gathered candidates, so gathering must have completed, and
+    a closed transport cannot be started. If no candidates were gathered, ICE
+    goes on to fail once the remote candidates end (W3C WebRTC section 5.6.4).
+    """
+    return (
+        iceTransport.iceGatherer.state == "completed" and iceTransport.state != "closed"
+    )
+
+
 def filter_preferred_codecs(
     codecs: list[RTCRtpCodecParameters], preferred: list[RTCRtpCodecCapability]
 ) -> list[RTCRtpCodecParameters]:
@@ -88,27 +112,32 @@ def find_common_codecs(
     local_codecs: list[RTCRtpCodecParameters],
     remote_codecs: list[RTCRtpCodecParameters],
 ) -> list[RTCRtpCodecParameters]:
-    common_base: dict[int, RTCRtpCodecParameters] = {}
-    rtx_by_base: dict[int, list[RTCRtpCodecParameters]] = {}
-    for c in remote_codecs:
-        # With RTP/RTCP mux, dynamic assignments below 64 can also be used
-        # (RFC 5761, section 4).
-        if (
-            c.payloadType not in range(64)
-            and c.payloadType not in rtp.DYNAMIC_PAYLOAD_TYPES
-        ):
-            continue
+    # RTP/RTCP mux allows payload types below 64 as well as 96 through 127
+    # (RFC 5761 section 4).
+    remote_codecs = [
+        codec
+        for codec in remote_codecs
+        if codec.payloadType in range(64)
+        or codec.payloadType in rtp.DYNAMIC_PAYLOAD_TYPES
+    ]
 
-        # Associate RTX after all the base codecs have been matched.
+    # Match codecs other than RTX first, as only "apt" ties an RTX codec to the
+    # codec it repairs, which may be listed after it (RFC 4588 section 8.1).
+    matched: dict[int, RTCRtpCodecParameters] = {}
+    local_rtx = {
+        (codec.parameters.get("apt"), codec.clockRate)
+        for codec in local_codecs
+        if is_rtx(codec)
+    }
+    common_rtx = set()
+    for index, c in enumerate(remote_codecs):
         if is_rtx(c):
-            apt = c.parameters.get("apt")
-            if isinstance(apt, int):
-                rtx_by_base.setdefault(apt, []).append(c)
             continue
 
-        # handle other codecs
         for codec in local_codecs:
             if is_codec_compatible(codec, c):
+                if (codec.payloadType, codec.clockRate) in local_rtx:
+                    common_rtx.add((c.payloadType, c.clockRate))
                 codec = copy.deepcopy(codec)
                 if codec.mimeType.lower() == "video/h265":
                     codec.parameters = negotiate_h265_parameters(
@@ -118,27 +147,31 @@ def find_common_codecs(
                 codec.rtcpFeedback = list(
                     filter(lambda x: x in c.rtcpFeedback, codec.rtcpFeedback)
                 )
-                common_base[codec.payloadType] = codec
+                matched[index] = codec
                 break
 
+    # Keep the remote order and include RTX only for codecs with mutual RTX.
     common = []
-    for payload_type, codec in common_base.items():
-        common.append(codec)
-        for rtx_codec in rtx_by_base.get(payload_type, []):
-            if rtx_codec.clockRate == codec.clockRate:
-                common.append(copy.deepcopy(rtx_codec))
+    for index, c in enumerate(remote_codecs):
+        if index in matched:
+            common.append(matched[index])
+        elif is_rtx(c) and (c.parameters.get("apt"), c.clockRate) in common_rtx:
+            common.append(copy.deepcopy(c))
     return common
 
 
 def find_common_header_extensions(
     local_extensions: list[RTCRtpHeaderExtensionParameters],
-    remote_extensions: list[RTCRtpHeaderExtensionParameters],
+    remote_extensions: list[sdp.ExtmapDescription],
 ) -> list[RTCRtpHeaderExtensionParameters]:
-    common = []
+    common: list[RTCRtpHeaderExtensionParameters] = []
     for rx in remote_extensions:
+        # Without attributes, a URI must not appear twice (RFC 8285 section 5).
+        if any(x.uri == rx.uri for x in common):
+            continue
         for lx in local_extensions:
             if lx.uri == rx.uri:
-                common.append(rx)
+                common.append(RTCRtpHeaderExtensionParameters(id=rx.id, uri=rx.uri))
     return common
 
 
@@ -260,13 +293,12 @@ def create_media_description_for_transceiver(
         fmt=[c.payloadType for c in codecs],
     )
     media.direction = direction
+    media.extmap = [
+        sdp.ExtmapDescription(id=x.id, uri=x.uri) for x in header_extensions
+    ]
     media.msid = f"{transceiver.sender._stream_id} {transceiver.sender._track_id}"
 
-    media.rtp = RTCRtpParameters(
-        codecs=codecs,
-        headerExtensions=header_extensions,
-        muxId=mid,
-    )
+    media.rtp = RTCRtpParameters(codecs=codecs, muxId=mid)
     media.rtcp_host = DISCARD_HOST
     media.rtcp_port = DISCARD_PORT
     media.rtcp_mux = True
@@ -287,6 +319,88 @@ def create_media_description_for_transceiver(
     add_transport_description(media, transceiver.receiver.transport)
 
     return media
+
+
+def add_bundle_group(description: sdp.SessionDescription, mids: list[str]) -> None:
+    """
+    Add a BUNDLE group listing those of the given MIDs whose "m=" sections are
+    not rejected (RFC 9429 sections 5.2.2 and 5.3.1).
+    """
+    accepted = [m.rtp.muxId for m in description.media if not is_rejected(m)]
+    items: list[Union[int, str]] = [mid for mid in mids if mid in accepted]
+    if items:
+        description.group.append(sdp.GroupDescription(semantic="BUNDLE", items=items))
+
+
+def get_bundle_mids(description: sdp.SessionDescription) -> list[str]:
+    """
+    Return the MIDs in the BUNDLE group, the first being the BUNDLE tag
+    (RFC 9143 section 7.5).
+    """
+    for group in description.group:
+        if group.semantic == "BUNDLE":
+            return [str(item) for item in group.items]
+    return []
+
+
+def get_bundle_tag(description: sdp.SessionDescription) -> Optional[str]:
+    """
+    Return the MID of the BUNDLE-tagged "m=" section, if there is a BUNDLE group.
+    """
+    mids = get_bundle_mids(description)
+    return mids[0] if mids else None
+
+
+def is_rejected(media: sdp.MediaDescription) -> bool:
+    """
+    Return whether an "m=" section is rejected, which its zero port indicates
+    unless it is bundle-only (RFC 9143 section 6).
+    """
+    return media.port == 0 and not media.bundle_only
+
+
+def reject_stopped_media(
+    description: sdp.SessionDescription,
+    stopped: list[tuple[sdp.MediaDescription, sdp.MediaDescription]],
+    bundle_tag: Optional[str],
+) -> None:
+    """
+    Reject the "m=" sections of stopped transceivers, each given with the
+    offered "m=" section (RFC 9429 sections 5.2.2 and 5.3.1).
+
+    A rejected "m=" section has a zero port and no "a=msid" line. Its transport
+    attributes are kept, as earlier versions of aiortc require them.
+
+    Rejecting the negotiated BUNDLE-tagged "m=" section, whose transport is in
+    use, moves browsers to a new transport aiortc cannot follow, so it is only
+    made inactive while others remain.
+    """
+    stopped_media = [media for media, offered in stopped]
+    others_remain = any(
+        m.rtp.muxId != bundle_tag and not is_rejected(m) and m not in stopped_media
+        for m in description.media
+    )
+    for media, offered in stopped:
+        media.direction = "inactive"
+        if media.rtp.muxId == bundle_tag and others_remain:
+            continue
+
+        media.port = 0
+        media.host = DISCARD_HOST
+        media.extmap = []
+        media.msid = None
+        media.ssrc = []
+        media.ssrc_group = []
+        media.ice_candidates = []
+        media.ice_candidates_complete = False
+
+        # The format is ignored, but at least one is required, which may be
+        # the first offered one (RFC 3264 sections 6 and 8.2).
+        media.fmt = offered.fmt[:1]
+        media.rtp = RTCRtpParameters(
+            codecs=[c for c in offered.rtp.codecs if c.payloadType in media.fmt],
+            muxId=media.rtp.muxId,
+        )
 
 
 def and_direction(a: str, b: str) -> str:
@@ -358,6 +472,9 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         self.__currentRemoteDescription: Optional[sdp.SessionDescription] = None
         self.__pendingLocalDescription: Optional[sdp.SessionDescription] = None
         self.__pendingRemoteDescription: Optional[sdp.SessionDescription] = None
+
+        # The BUNDLE tag of the last answer, whose transport the group uses.
+        self.__negotiatedBundleTag: Optional[str] = None
 
     @property
     def connectionState(self) -> str:
@@ -499,14 +616,17 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         # don't add track twice
         self.__assertTrackHasNoSender(track)
 
+        # Reuse a transceiver without a track, unless it is stopped (W3C
+        # webrtc-pc, addTrack).
         for transceiver in self.__transceivers:
-            if transceiver.kind == track.kind:
-                if transceiver.sender.track is None:
-                    transceiver.sender.replaceTrack(track)
-                    transceiver.direction = or_direction(
-                        transceiver.direction, "sendonly"
-                    )
-                    return transceiver.sender
+            if (
+                transceiver.kind == track.kind
+                and transceiver.sender.track is None
+                and not transceiver.stopped
+            ):
+                transceiver.sender.replaceTrack(track)
+                transceiver.direction = or_direction(transceiver.direction, "sendonly")
+                return transceiver.sender
 
         transceiver = self.__createTransceiver(
             direction="sendrecv", kind=track.kind, sender_track=track
@@ -601,17 +721,20 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         )
         description.type = "answer"
 
-        for remote_m in self.__remoteDescription().media:
+        remote = self.__remoteDescription()
+        stopped = []
+        for remote_m in remote.media:
             if remote_m.kind in ["audio", "video"]:
                 transceiver = self.__getTransceiverByMid(remote_m.rtp.muxId)
-                codecs = filter_preferred_codecs(
-                    find_common_codecs(CODECS[remote_m.kind], remote_m.rtp.codecs),
-                    transceiver._preferred_codecs,
-                )
-                if not codecs:
-                    raise OperationError(
-                        f"Failed to create {remote_m.kind} answer send parameters"
+                codecs = find_common_codecs(CODECS[remote_m.kind], remote_m.rtp.codecs)
+                if not transceiver.stopped:
+                    codecs = filter_preferred_codecs(
+                        codecs, transceiver._preferred_codecs
                     )
+                    if not codecs:
+                        raise OperationError(
+                            f"Failed to create {remote_m.kind} answer send parameters"
+                        )
                 media = create_media_description_for_transceiver(
                     transceiver,
                     cname=self.__cname,
@@ -620,10 +743,12 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                         transceiver.direction, transceiver._offerDirection
                     ),
                     header_extensions=find_common_header_extensions(
-                        HEADER_EXTENSIONS[remote_m.kind], remote_m.rtp.headerExtensions
+                        HEADER_EXTENSIONS[remote_m.kind], remote_m.extmap
                     ),
                     mid=transceiver.mid,
                 )
+                if transceiver.stopped:
+                    stopped.append((media, remote_m))
                 dtlsTransport = transceiver.receiver.transport
             else:
                 media = create_media_description_for_sctp(
@@ -639,10 +764,10 @@ class RTCPeerConnection(AsyncIOEventEmitter):
 
             description.media.append(media)
 
-        bundle = sdp.GroupDescription(semantic="BUNDLE", items=[])
-        for media in description.media:
-            bundle.items.append(media.rtp.muxId)
-        description.group.append(bundle)
+        reject_stopped_media(
+            description, stopped, bundle_tag=self.__negotiatedBundleTag
+        )
+        add_bundle_group(description, get_bundle_mids(remote))
 
         return wrap_session_description(description)
 
@@ -688,12 +813,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         # check state is valid
         self.__assertNotClosed()
 
-        # offer codecs
-        offer_codecs = {}
-        for transceiver in self.__transceivers:
-            offer_codecs[transceiver] = filter_preferred_codecs(
-                CODECS[transceiver.kind][:], transceiver._preferred_codecs
-            )
+        # Draft offers must leave the active RTP parameters alone.
+        offer_codecs = {
+            t: filter_preferred_codecs(CODECS[t.kind], t._preferred_codecs)
+            for t in self.__transceivers
+        }
 
         mids = self.__seenMids.copy()
 
@@ -717,6 +841,7 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             return media[i] if i < len(media) else None
 
         # handle existing transceivers / sctp
+        stopped = []
         local_media = get_media(self.__localDescription())
         remote_media = get_media(self.__remoteDescription())
         for i in range(max(len(local_media), len(remote_media))):
@@ -727,16 +852,17 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             if media_kind in ["audio", "video"]:
                 transceiver = self.__getTransceiverByMid(mid)
                 transceiver._set_mline_index(i)
-                description.media.append(
-                    create_media_description_for_transceiver(
-                        transceiver,
-                        cname=self.__cname,
-                        codecs=offer_codecs[transceiver],
-                        direction=transceiver.direction,
-                        header_extensions=HEADER_EXTENSIONS[media_kind][:],
-                        mid=mid,
-                    )
+                media = create_media_description_for_transceiver(
+                    transceiver,
+                    cname=self.__cname,
+                    codecs=offer_codecs[transceiver],
+                    direction=transceiver.direction,
+                    header_extensions=HEADER_EXTENSIONS[media_kind],
+                    mid=mid,
                 )
+                if transceiver.stopped:
+                    stopped.append((media, media))
+                description.media.append(media)
             else:
                 self.__sctp_mline_index = i
                 description.media.append(
@@ -775,7 +901,7 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                     cname=self.__cname,
                     codecs=offer_codecs[transceiver],
                     direction=transceiver.direction,
-                    header_extensions=HEADER_EXTENSIONS[transceiver.kind][:],
+                    header_extensions=HEADER_EXTENSIONS[transceiver.kind],
                     mid=allocate_mid(mids),
                 )
             )
@@ -786,10 +912,10 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         ):
             add_datachannel_section()
 
-        bundle = sdp.GroupDescription(semantic="BUNDLE", items=[])
-        for media in description.media:
-            bundle.items.append(media.rtp.muxId)
-        description.group.append(bundle)
+        reject_stopped_media(
+            description, stopped, bundle_tag=self.__negotiatedBundleTag
+        )
+        add_bundle_group(description, [m.rtp.muxId for m in description.media])
 
         return wrap_session_description(description)
 
@@ -865,20 +991,27 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                 sessionDescription.sdp,
             )
 
-        # parse and validate description
+        # Parse and validate the description.
         description = sdp.SessionDescription.parse(sessionDescription.sdp)
         description.type = sessionDescription.type
         self.__validate_description(description, is_local=True)
 
-        # Use the codecs in the answer being applied, which may differ from
-        # the last answer generated or the current codec preferences.
         is_answer = description.type in ["answer", "pranswer"]
         answer_codecs = {}
         if is_answer:
             remote_description = self.__remoteDescription()
             for i, media in enumerate(description.media):
-                if media.kind in ["audio", "video"]:
+                if (
+                    media.kind in ["audio", "video"]
+                    and not is_rejected(media)
+                    and not self.__getTransceiverByMLineIndex(i).stopped
+                ):
+                    # Use the formats selected by this answer, but send with
+                    # the PTs in the offer (RFC 3264 section 6.1).
                     codecs = find_common_codecs(CODECS[media.kind], media.rtp.codecs)
+                    codecs = find_common_codecs(
+                        codecs, remote_description.media[i].rtp.codecs
+                    )
                     if not codecs:
                         raise OperationError(
                             f"Failed to set local {media.kind} description "
@@ -886,64 +1019,82 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                         )
                     answer_codecs[i] = codecs
 
-        # assign MID
+        # Assign the MIDs.
+        rejectedTransceivers: list[RTCRtpTransceiver] = []
         for i, media in enumerate(description.media):
             mid = media.rtp.muxId
             self.__seenMids.add(mid)
             if media.kind in ["audio", "video"]:
                 transceiver = self.__getTransceiverByMLineIndex(i)
                 transceiver._set_mid(mid)
+                if is_answer:
+                    if is_rejected(media):
+                        rejectedTransceivers.append(transceiver)
+                    if transceiver.stopped or is_rejected(media):
+                        transceiver._setCurrentDirection("inactive")
+                    else:
+                        transceiver._codecs = answer_codecs[i]
+                        transceiver._headerExtensions = find_common_header_extensions(
+                            HEADER_EXTENSIONS[media.kind], media.extmap
+                        )
+                        transceiver._setCurrentDirection(media.direction or "sendrecv")
             else:
                 self.__sctp.mid = mid
 
-        # set ICE role
+        # Set the ICE role.
         if description.type == "offer":
             for iceTransport in self.__iceTransports:
                 if not iceTransport._role_set:
                     iceTransport._connection.ice_controlling = True
                     iceTransport._role_set = True
 
-        # set DTLS role
+        # Set the DTLS role.
         if is_answer:
             for i, media in enumerate(description.media):
-                if media.kind in ["audio", "video"]:
+                if is_rejected(media):
+                    continue
+                elif media.kind in ["audio", "video"]:
                     transceiver = self.__getTransceiverByMLineIndex(i)
                     transceiver.receiver.transport._set_role(media.dtls.role)
                 else:
                     self.__sctp.transport._set_role(media.dtls.role)
 
-        # gather candidates
-        await self.__gather()
-        for i, media in enumerate(description.media):
-            if media.kind in ["audio", "video"]:
-                transceiver = self.__getTransceiverByMLineIndex(i)
-                if is_answer:
-                    transceiver._codecs = answer_codecs[i]
-                    transceiver._headerExtensions = media.rtp.headerExtensions
-                    transceiver._remote_media = remote_description.media[i]
-                    transceiver._setCurrentDirection(media.direction or "sendrecv")
-                add_transport_description(media, transceiver.receiver.transport)
-            else:
-                add_transport_description(media, self.__sctp.transport)
-
-        # connect
-        asyncio.ensure_future(self.__connect())
-
-        # replace description
+        # Store the description before the signaling state changes, so that
+        # it is visible at once (W3C webrtc-pc, set the session description).
         if description.type == "answer":
             self.__currentLocalDescription = description
             self.__currentRemoteDescription = self.__pendingRemoteDescription
             self.__pendingLocalDescription = None
             self.__pendingRemoteDescription = None
+            self.__negotiatedBundleTag = get_bundle_tag(description)
         else:
             self.__pendingLocalDescription = description
-
         if description.type == "offer":
             self.__setSignalingState("have-local-offer")
         elif description.type == "pranswer":
             self.__setSignalingState("have-local-pranswer")
         else:
             self.__setSignalingState("stable")
+
+        if description.type == "answer":
+            for transceiver in rejectedTransceivers:
+                if not transceiver.stopped:
+                    await transceiver.stop()
+
+        # Gather candidates and add them to the stored description. A pending
+        # __connect() task may run meanwhile, as the description is applied.
+        await self.__gather()
+        for i, media in enumerate(description.media):
+            if is_rejected(media):
+                continue
+            elif media.kind in ["audio", "video"]:
+                transceiver = self.__getTransceiverByMLineIndex(i)
+                add_transport_description(media, transceiver.receiver.transport)
+            else:
+                add_transport_description(media, self.__sctp.transport)
+
+        # Start the transports and transceivers in the background.
+        asyncio.ensure_future(self.__connect())
 
     async def setRemoteDescription(
         self, sessionDescription: RTCSessionDescription
@@ -968,17 +1119,37 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         description.type = sessionDescription.type
         self.__validate_description(description, is_local=False)
 
+        is_answer = description.type in ["answer", "pranswer"]
+        common_codecs = {}
+        for i, media in enumerate(description.media):
+            if media.kind in ["audio", "video"] and not is_rejected(media):
+                local_codecs = CODECS[media.kind]
+                if is_answer:
+                    local_codecs = find_common_codecs(
+                        local_codecs, self.__pendingLocalDescription.media[i].rtp.codecs
+                    )
+                common = find_common_codecs(local_codecs, media.rtp.codecs)
+                if is_answer and not common:
+                    raise OperationError(
+                        f"Failed to set remote {media.kind} description send parameters"
+                    )
+                common_codecs[i] = common
+
         # apply description
         iceCandidates: dict[RTCIceTransport, sdp.MediaDescription] = {}
-        answer_parameters = []
+        rejectedTransceivers: list[RTCRtpTransceiver] = []
         trackEvents = []
         for i, media in enumerate(description.media):
             self.__seenMids.add(media.rtp.muxId)
             if media.kind in ["audio", "video"]:
-                # find transceiver
+                # Find the transceiver, but do not give a rejected "m=" section
+                # one which has no MID yet.
+                rejected = is_rejected(media)
                 transceiver = None
                 for t in self.__transceivers:
-                    if t.kind == media.kind and t.mid in [None, media.rtp.muxId]:
+                    if t.kind == media.kind and (
+                        t.mid == media.rtp.muxId or (t.mid is None and not rejected)
+                    ):
                         transceiver = t
                         break
                 if transceiver is None:
@@ -989,27 +1160,31 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                     transceiver._set_mid(media.rtp.muxId)
                     transceiver._set_mline_index(i)
 
-                # negotiate codecs
-                common = filter_preferred_codecs(
-                    find_common_codecs(CODECS[media.kind], media.rtp.codecs),
-                    transceiver._preferred_codecs,
-                )
+                # An offered "m=" section without a supported format is
+                # rejected in the answer (RFC 9429 section 5.3.1).
+                rejected = rejected or not common_codecs[i]
 
-                if not len(common):
-                    raise OperationError(
-                        "Failed to set remote {} description send parameters".format(
-                            media.kind
+                # A rejected "m=" section is inactive and stops its transceiver
+                # once the description is stored (W3C webrtc-pc, set the session
+                # description).
+                if rejected or transceiver.stopped:
+                    direction = "inactive"
+                else:
+                    direction = reverse_direction(media.direction or "sendrecv")
+                if is_answer:
+                    if not rejected:
+                        transceiver._codecs = common_codecs[i]
+                        transceiver._headerExtensions = find_common_header_extensions(
+                            HEADER_EXTENSIONS[media.kind], media.extmap
                         )
-                    )
-
-                # configure direction
-                direction = reverse_direction(media.direction or "sendrecv")
-                if description.type in ["answer", "pranswer"]:
-                    answer_parameters.append((transceiver, media, common, direction))
+                    transceiver._setCurrentDirection(direction)
                 else:
                     transceiver._offerDirection = direction
+                if rejected:
+                    rejectedTransceivers.append(transceiver)
+                    continue
 
-                # create remote stream track
+                # Create the remote track if media is received.
                 if (
                     direction in ["recvonly", "sendrecv"]
                     and not transceiver.receiver.track
@@ -1063,12 +1238,36 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             # set DTLS role
             if description.type == "offer" and media.dtls.role == "client":
                 dtlsTransport._set_role(role="server")
-            if description.type in ["answer", "pranswer"]:
+            if is_answer:
                 dtlsTransport._set_role(
                     role="server" if media.dtls.role == "client" else "client"
                 )
 
-        # remove bundled transports
+        # Store the description before the first await, so that a pending
+        # __connect() task does not see it half applied, and before the
+        # signaling state changes (W3C webrtc-pc, set the session description).
+        if description.type == "answer":
+            self.__currentRemoteDescription = description
+            self.__currentLocalDescription = self.__pendingLocalDescription
+            self.__pendingLocalDescription = None
+            self.__pendingRemoteDescription = None
+            self.__negotiatedBundleTag = get_bundle_tag(description)
+        else:
+            self.__pendingRemoteDescription = description
+        if description.type == "offer":
+            self.__setSignalingState("have-remote-offer")
+        elif description.type == "pranswer":
+            self.__setSignalingState("have-remote-pranswer")
+        else:
+            self.__setSignalingState("stable")
+
+        # Stop the transceivers of rejected "m=" sections.
+        if description.type != "pranswer":
+            for transceiver in rejectedTransceivers:
+                if not transceiver.stopped:
+                    await transceiver.stop()
+
+        # Move the bundled media to the transport of the BUNDLE-tagged section.
         bundle = next((x for x in description.group if x.semantic == "BUNDLE"), None)
         if bundle and bundle.items:
             # find main media stream
@@ -1081,34 +1280,37 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             if self.__sctp and self.__sctp.mid == primaryMid:
                 primaryTransport = self.__sctp.transport
 
+            # The loop above leaves the last section on a shared transport, but the
+            # tagged section's candidates apply to the group (RFC 9143 sections 7.4
+            # and 10).
+            primaryMedia = next(
+                (m for m in description.media if m.rtp.muxId == primaryMid), None
+            )
+            if primaryTransport is not None and primaryMedia is not None:
+                iceCandidates[primaryTransport.transport] = primaryMedia
+
             # replace transport for bundled media
-            oldTransports = set()
-            slaveMids = bundle.items[1:]
+            otherMids = bundle.items[1:]
             for transceiver in self.__transceivers:
-                if transceiver.mid in slaveMids and not transceiver._bundled:
-                    oldTransports.add(transceiver.receiver.transport)
+                if (
+                    transceiver.mid in otherMids
+                    and transceiver.receiver.transport != primaryTransport
+                ):
                     transceiver.receiver.setTransport(primaryTransport)
                     transceiver.sender.setTransport(primaryTransport)
                     transceiver._bundled = True
             if (
                 self.__sctp
-                and self.__sctp.mid in slaveMids
-                and not self.__sctp._bundled
+                and self.__sctp.mid in otherMids
+                and self.__sctp.transport != primaryTransport
             ):
-                oldTransports.add(self.__sctp.transport)
                 self.__sctp.setTransport(primaryTransport)
                 self.__sctp._bundled = True
 
-            # stop and discard old ICE transports
-            for dtlsTransport in oldTransports:
-                await dtlsTransport.stop()
-                await dtlsTransport.transport.stop()
-                self.__dtlsTransports.discard(dtlsTransport)
-                self.__iceTransports.discard(dtlsTransport.transport)
-                iceCandidates.pop(dtlsTransport.transport, None)
-            self.__updateIceGatheringState()
-            self.__updateIceConnectionState()
-            self.__updateConnectionState()
+        # Discard the transports replaced by the bundled one, and those left
+        # only to stopped transceivers.
+        for dtlsTransport in await self.__discardUnusedTransports():
+            iceCandidates.pop(dtlsTransport.transport, None)
 
         # add remote candidates
         coros = [
@@ -1117,50 +1319,36 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         ]
         await asyncio.gather(*coros)
 
-        for transceiver, media, codecs, direction in answer_parameters:
-            transceiver._codecs = codecs
-            transceiver._headerExtensions = find_common_header_extensions(
-                HEADER_EXTENSIONS[media.kind], media.rtp.headerExtensions
-            )
-            transceiver._remote_media = media
-            transceiver._setCurrentDirection(direction)
-
         # FIXME: in aiortc 2.0.0 emit RTCTrackEvent directly
         for event in trackEvents:
             self.emit("track", event.track)
 
-        # connect
+        # Start the transports and transceivers in the background.
         asyncio.ensure_future(self.__connect())
 
-        # replace description
-        if description.type == "answer":
-            self.__currentRemoteDescription = description
-            self.__currentLocalDescription = self.__pendingLocalDescription
-            self.__pendingLocalDescription = None
-            self.__pendingRemoteDescription = None
-        else:
-            self.__pendingRemoteDescription = description
-
-        if description.type == "offer":
-            self.__setSignalingState("have-remote-offer")
-        elif description.type == "pranswer":
-            self.__setSignalingState("have-remote-pranswer")
-        else:
-            self.__setSignalingState("stable")
-
     async def __connect(self) -> None:
+        # The connection may have been closed before this task got to run.
+        if self.__isClosed:
+            return
+
         for transceiver in self.__transceivers:
             dtlsTransport = transceiver.receiver.transport
             iceTransport = dtlsTransport.transport
-            if (
-                iceTransport.iceGatherer.getLocalCandidates()
-                and transceiver in self.__remoteIce
-            ):
+            if can_start_ice(iceTransport) and transceiver in self.__remoteIce:
                 await iceTransport.start(self.__remoteIce[transceiver])
-                if dtlsTransport.state == "new":
+                if can_start_dtls(dtlsTransport):
                     await dtlsTransport.start(self.__remoteDtls[transceiver])
-                if dtlsTransport.state == "connected":
-                    if transceiver.currentDirection in ["sendonly", "sendrecv"]:
+                if dtlsTransport.state == "connected" and not transceiver.stopped:
+                    # A provisional or final answer chooses the formats to
+                    # send (RFC 9429 sections 3.2 and 5.11).
+                    if transceiver.currentDirection in [
+                        "sendonly",
+                        "sendrecv",
+                    ] and self.signalingState in [
+                        "have-local-pranswer",
+                        "have-remote-pranswer",
+                        "stable",
+                    ]:
                         await transceiver.sender.send(self.__localRtp(transceiver))
                     if transceiver.currentDirection in ["recvonly", "sendrecv"]:
                         await transceiver.receiver.receive(
@@ -1169,12 +1357,9 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         if self.__sctp:
             dtlsTransport = self.__sctp.transport
             iceTransport = dtlsTransport.transport
-            if (
-                iceTransport.iceGatherer.getLocalCandidates()
-                and self.__sctp in self.__remoteIce
-            ):
+            if can_start_ice(iceTransport) and self.__sctp in self.__remoteIce:
                 await iceTransport.start(self.__remoteIce[self.__sctp])
-                if dtlsTransport.state == "new":
+                if can_start_dtls(dtlsTransport):
                     await dtlsTransport.start(self.__remoteDtls[self.__sctp])
                 if dtlsTransport.state == "connected":
                     await self.__sctp.start(
@@ -1207,11 +1392,15 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                 )
             iceGatherer = RTCIceGatherer(
                 iceServers=self.__configuration.iceServers,
+                iceTransportPolicy=self.__configuration.iceTransportPolicy,
                 local_username=parameters.usernameFragment,
                 local_password=parameters.password,
             )
         else:
-            iceGatherer = RTCIceGatherer(iceServers=self.__configuration.iceServers)
+            iceGatherer = RTCIceGatherer(
+                iceServers=self.__configuration.iceServers,
+                iceTransportPolicy=self.__configuration.iceTransportPolicy,
+            )
 
         iceGatherer.on("statechange", self.__updateIceGatheringState)
         iceTransport = RTCIceTransport(iceGatherer)
@@ -1262,8 +1451,10 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                 dtlsTransport = self.__sctp.transport
                 bundled = True
         elif self.__configuration.bundlePolicy == RTCBundlePolicy.BALANCED:
+            # The transport of a stopped transceiver may have been discarded.
             transceiver = next(
-                filter(lambda t: t.kind == kind, self.__transceivers), None
+                filter(lambda t: t.kind == kind and not t.stopped, self.__transceivers),
+                None,
             )
             if transceiver:
                 dtlsTransport = transceiver.receiver.transport
@@ -1278,11 +1469,38 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             sender=RTCRtpSender(sender_track or kind, dtlsTransport),
             receiver=RTCRtpReceiver(kind, dtlsTransport),
         )
+        transceiver.receiver._set_rtcp_cname(self.__cname)
         transceiver.receiver._set_rtcp_ssrc(transceiver.sender._ssrc)
         transceiver.sender._stream_id = self.__stream_id
         transceiver._bundled = bundled
         self.__transceivers.append(transceiver)
         return transceiver
+
+    async def __discardUnusedTransports(self) -> set[RTCDtlsTransport]:
+        """
+        Stop and return the transports which no transceiver or data channel
+        uses any more, such as those of rejected "m=" sections which are not
+        bundled (RFC 9429 section 5.11).
+        """
+        used = {t.receiver.transport for t in self.__transceivers if not t.stopped}
+        if self.__sctp is not None:
+            used.add(self.__sctp.transport)
+
+        # Closing every transport would make the remote end close the
+        # connection, so they are kept if none is used.
+        if not used:
+            return set()
+
+        unused = self.__dtlsTransports - used
+        for dtlsTransport in unused:
+            await dtlsTransport.stop()
+            await dtlsTransport.transport.stop()
+            self.__dtlsTransports.discard(dtlsTransport)
+            self.__iceTransports.discard(dtlsTransport.transport)
+        self.__updateIceGatheringState()
+        self.__updateIceConnectionState()
+        self.__updateConnectionState()
+        return unused
 
     def __getTransceiverByMid(self, mid: str) -> Optional[RTCRtpTransceiver]:
         return next(filter(lambda x: x.mid == mid, self.__transceivers), None)
@@ -1313,32 +1531,44 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         return self.__pendingRemoteDescription or self.__currentRemoteDescription
 
     def __remoteRtp(self, transceiver: RTCRtpTransceiver) -> RTCRtpReceiveParameters:
-        media = transceiver._remote_media
+        mline_index = transceiver._get_mline_index()
+        # An offer alone does not replace the applied RTP parameters.
+        if self.signalingState in ["have-local-pranswer", "have-remote-pranswer"]:
+            local = self.__pendingLocalDescription
+            remote = self.__pendingRemoteDescription
+        else:
+            local = self.__currentLocalDescription
+            remote = self.__currentRemoteDescription
+        media = remote.media[mline_index]
+
+        # Incoming RTP uses the payload types from the local description,
+        # which may differ from the remote one (RFC 9429 section 5.9).
+        codecs = find_common_codecs(
+            transceiver._codecs,
+            local.media[mline_index].rtp.codecs,
+        )
 
         receiveParameters = RTCRtpReceiveParameters(
-            codecs=transceiver._codecs,
+            codecs=codecs,
             headerExtensions=transceiver._headerExtensions,
             muxId=media.rtp.muxId,
             rtcp=media.rtp.rtcp,
         )
         if len(media.ssrc):
+            # Create encodings for codecs other than RTX first, as the codec an
+            # RTX codec repairs may be listed after it (RFC 4588 section 8.1).
             encodings: dict[int, RTCRtpDecodingParameters] = {}
-            for codec in transceiver._codecs:
-                if is_rtx(codec):
-                    apt = codec.parameters.get("apt")
-                    if (
-                        isinstance(apt, int)
-                        and apt in encodings
-                        and len(media.ssrc) == 2
-                    ):
-                        encodings[apt].rtx = RTCRtpRtxParameters(
-                            ssrc=media.ssrc[1].ssrc
-                        )
-                    continue
+            for codec in codecs:
+                if not is_rtx(codec):
+                    encodings[codec.payloadType] = RTCRtpDecodingParameters(
+                        ssrc=media.ssrc[0].ssrc, payloadType=codec.payloadType
+                    )
 
-                encodings[codec.payloadType] = RTCRtpDecodingParameters(
-                    ssrc=media.ssrc[0].ssrc, payloadType=codec.payloadType
-                )
+            # Then map each RTX codec to the encoding of the codec it repairs.
+            for codec in filter(is_rtx, codecs):
+                apt = codec.parameters.get("apt")
+                if isinstance(apt, int) and apt in encodings and len(media.ssrc) == 2:
+                    encodings[apt].rtx = RTCRtpRtxParameters(ssrc=media.ssrc[1].ssrc)
             receiveParameters.encodings = list(encodings.values())
         return receiveParameters
 
@@ -1464,9 +1694,24 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                         f'"{self.signalingState}"'
                     )
 
+            # Rejecting the BUNDLE-tagged "m=" section while a BUNDLE group remains
+            # moves browsers to a new transport aiortc cannot follow.
+            if get_bundle_mids(description) and any(
+                is_rejected(media) and media.rtp.muxId == self.__negotiatedBundleTag
+                for media in description.media
+            ):
+                raise OperationError(
+                    "Rejecting the BUNDLE-tagged media section is not supported"
+                )
+
         for media in description.media:
             if media.kind not in ["audio", "video", "application"]:
                 raise ValueError(f"Unsupported media kind '{media.kind}'")
+
+            # A rejected "m=" section may omit all its attributes (RFC 3264
+            # section 8.2).
+            if media.kind in ["audio", "video"] and is_rejected(media):
+                continue
 
             # check ICE credentials were provided
             if not media.ice.usernameFragment or not media.ice.password:

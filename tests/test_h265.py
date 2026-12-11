@@ -3,7 +3,7 @@ from io import BytesIO
 from unittest import TestCase
 
 import av
-from aiortc.codecs import depayload, get_decoder, get_encoder
+from aiortc.codecs import depayload, get_decoder, get_encoder, is_keyframe
 from aiortc.codecs.h265 import (
     H265Decoder,
     H265Encoder,
@@ -140,6 +140,13 @@ class H265NegotiationTest(TestCase):
                     get_decoder(remote)
 
     def test_lower_level_preferences_and_rtx(self) -> None:
+        local_rtx = RTCRtpCodecParameters(
+            mimeType="video/rtx",
+            clockRate=90000,
+            payloadType=104,
+            parameters={"apt": H265_CODEC.payloadType},
+        )
+        local_codecs = [H265_CODEC, local_rtx]
         remote = RTCRtpCodecParameters(
             mimeType="video/H265",
             clockRate=90000,
@@ -152,7 +159,7 @@ class H265NegotiationTest(TestCase):
             payloadType=111,
             parameters={"apt": 110},
         )
-        common = find_common_codecs([H265_CODEC], [remote, rtx])
+        common = find_common_codecs(local_codecs, [remote, rtx])
         preferred = [
             RTCRtpCodecCapability(
                 mimeType="video/H265", clockRate=90000, parameters={"level-id": "93"}
@@ -165,11 +172,12 @@ class H265NegotiationTest(TestCase):
         assert isinstance(encoder, H265Encoder)
         self.assertEqual(encoder.level_id, 60)
         self.assertEqual(encoder.target_bitrate, 1000000)
-        rtx.parameters["apt"] = 109
         self.assertEqual(find_common_codecs([H265_CODEC], [remote, rtx]), [remote])
+        rtx.parameters["apt"] = 109
+        self.assertEqual(find_common_codecs(local_codecs, [remote, rtx]), [remote])
         rtx.parameters["apt"] = 110
         rtx.clockRate = 8000
-        self.assertEqual(find_common_codecs([H265_CODEC], [remote, rtx]), [remote])
+        self.assertEqual(find_common_codecs(local_codecs, [remote, rtx]), [remote])
 
     def test_sdp_parameters_roundtrip(self) -> None:
         sdp = (
@@ -203,6 +211,26 @@ class H265NegotiationTest(TestCase):
 
 
 class H265PayloadTest(TestCase):
+    def test_is_keyframe(self) -> None:
+        parameter_sets = b"\x00\x00\x00\x01\x40\x01a\x00\x00\x01\x42\x01b"
+        for nal_type in range(48):
+            data = parameter_sets + b"\x00\x00\x01" + bytes([nal_type << 1, 1]) + b"c"
+            with self.subTest(nal_type=nal_type):
+                self.assertEqual(is_keyframe(H265_CODEC, data), 16 <= nal_type <= 23)
+        self.assertFalse(is_keyframe(H265_CODEC, parameter_sets))
+
+    def test_is_keyframe_invalid_data(self) -> None:
+        for data in (
+            b"",
+            b"\x26\x01a",
+            b"\x00\x00\x00\x03\x26\x01a",
+            b"\x00\x00\x01",
+            b"\x00\x00\x01\x26\x01",
+            b"\x00\x00\x01\xa6\x01a",
+        ):
+            with self.subTest(data=data):
+                self.assertFalse(is_keyframe(H265_CODEC, data))
+
     def test_single_nal(self) -> None:
         descriptor, data = H265PayloadDescriptor.parse(b"\x40\x01abc")
         self.assertTrue(descriptor.first_fragment)
@@ -626,6 +654,21 @@ class H265Test(CodecTestCase):
         self.assertGreaterEqual(int(pixel[0]), 240)
         self.assertLessEqual(int(pixel[1]), 10)
         self.assertLessEqual(int(pixel[2]), 10)
+
+    def test_reset(self) -> None:
+        encoder = H265Encoder()
+        for pts in (9000, 12000):
+            payloads, _ = encoder.encode(self.create_video_frame(320, 240, pts))
+        data = b"".join(map(h265_depayload, payloads))
+        self.assertFalse(is_keyframe(H265_CODEC, data))
+
+        encoder.reset()
+        payloads, timestamp = encoder.encode(self.create_video_frame(320, 240, 0))
+        self.assertEqual(timestamp, 0)
+        data = b"".join(map(h265_depayload, payloads))
+        frames = H265Decoder().decode(JitterFrame(data, timestamp))
+        self.assertEqual(len(frames), 1)
+        self.assertTrue(frames[0].key_frame)
 
     def test_level_limits(self) -> None:
         with self.assertRaises(ValueError):

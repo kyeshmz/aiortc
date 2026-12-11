@@ -4,7 +4,7 @@ from collections.abc import Callable
 import aioice.ice
 import aioice.stun
 from aiortc.exceptions import InvalidStateError
-from aiortc.rtcconfiguration import RTCIceServer
+from aiortc.rtcconfiguration import RTCIceServer, RTCIceTransportPolicy
 from aiortc.rtcicetransport import (
     RTCIceCandidate,
     RTCIceGatherer,
@@ -259,6 +259,18 @@ class RTCIceGathererTest(TestCase):
         # close
         await gatherer._connection.close()
 
+    @asynctest
+    async def test_gather_relay(self) -> None:
+        # The default STUN server must not yield server-reflexive candidates, and
+        # without a TURN server nothing is left (RFC 9429 section 3.5.3).
+        gatherer = RTCIceGatherer(iceTransportPolicy=RTCIceTransportPolicy.RELAY)
+        await gatherer.gather()
+        self.assertEqual(gatherer.state, "completed")
+        self.assertEqual(gatherer.getLocalCandidates(), [])
+
+        # close
+        await gatherer._connection.close()
+
     def test_default_ice_servers(self) -> None:
         self.assertEqual(
             RTCIceGatherer.getDefaultIceServers(),
@@ -426,6 +438,36 @@ class RTCIceTransportTest(TestCase):
         self.assertEqual(transport_2.state, "closed")
 
     @asynctest
+    async def test_connect_then_stop(self) -> None:
+        gatherer_1 = RTCIceGatherer()
+        transport_1 = RTCIceTransport(gatherer_1)
+
+        gatherer_2 = RTCIceGatherer()
+        transport_2 = RTCIceTransport(gatherer_2)
+
+        await asyncio.gather(gatherer_1.gather(), gatherer_2.gather())
+        for candidate in gatherer_2.getLocalCandidates():
+            await transport_1.addRemoteCandidate(candidate)
+        await transport_1.addRemoteCandidate(None)
+
+        # Call stop() while connectivity checks are still in progress.
+        start_task = asyncio.ensure_future(
+            transport_1.start(gatherer_2.getLocalParameters())
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(transport_1.state, "checking")
+        await transport_1.stop()
+        await start_task
+        self.assertEqual(transport_1.state, "closed")
+
+        # The transport cannot be restarted.
+        with self.assertRaises(InvalidStateError) as cm:
+            await transport_1.start(gatherer_2.getLocalParameters())
+        self.assertEqual(str(cm.exception), "RTCIceTransport is closed")
+
+        await transport_2.stop()
+
+    @asynctest
     async def test_connect_when_closed(self) -> None:
         gatherer = RTCIceGatherer()
         transport = RTCIceTransport(gatherer)
@@ -457,11 +499,11 @@ class RTCIceTransportTest(TestCase):
         )
         self.assertEqual(gatherer.state, "new")
         self.assertEqual(transport.state, "failed")
-        self.assertEqual(states, ["checking", "failed"])
+        self.assertEqual(states, ["failed"])
 
         await transport.stop()
         self.assertEqual(transport.state, "closed")
-        self.assertEqual(states, ["checking", "failed", "closed"])
+        self.assertEqual(states, ["failed", "closed"])
         await asyncio.sleep(0)
         self.assertEqual(asyncio.all_tasks(), tasks)
 

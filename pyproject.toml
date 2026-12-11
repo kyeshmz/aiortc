@@ -25,7 +25,7 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    "aioice>=0.10.2,<1.0.0",
+    "aioice>=0.15.1,<1.0.0",
     "av>=14.0.0,<20.0.0",
     "cryptography>=44.0.0",
     "google-crc32c>=1.1",
@@ -34,13 +34,6 @@ dependencies = [
     "pyopenssl>=25.0.0",
 ]
 dynamic = ["version"]
-
-[project.optional-dependencies]
-dev = [
-    "aiohttp>=3.7.0",
-    "coverage[toml]>=7.2.2",
-    "numpy>=1.19.0",
-]
 
 [project.urls]
 homepage = "https://github.com/aiortc/aiortc"
@@ -58,6 +51,7 @@ source = ["aiortc"]
 disallow_untyped_calls = true
 disallow_untyped_decorators = true
 disallow_untyped_defs = true
+files = ["src", "tests"]
 ignore_missing_imports = true
 strict_optional = false
 warn_redundant_casts = true

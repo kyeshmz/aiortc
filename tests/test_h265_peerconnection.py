@@ -18,7 +18,6 @@ from aiortc import (
 )
 from aiortc.codecs.h265 import H265Encoder, h265_depayload
 from aiortc.contrib.media import MediaPlayer, MediaRelay
-from aiortc.exceptions import OperationError
 from aiortc.mediastreams import MediaStreamError, MediaStreamTrack
 from aiortc.rtcrtpparameters import ParametersDict
 from aiortc.rtp import RtpPacket, is_rtcp
@@ -259,6 +258,56 @@ class H265PeerConnectionTest(CodecTestCase):
             await asyncio.gather(sender.close(), receiver.close())
 
     @asynctest
+    async def test_unrecoverable_loss_resumes_at_a_keyframe(self) -> None:
+        sender = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        receiver = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        try:
+            sender.addTrack(VideoStreamTrack())
+            receiver.addTransceiver("video", direction="recvonly")
+            for pc in (sender, receiver):
+                self.prefer_hevc(pc)
+
+            transport = sender.getSenders()[0].transport
+            send_rtp = transport._send_rtp
+            first_timestamp: int | None = None
+            lost_sequence: int | None = None
+
+            async def simulate_loss(data: bytes) -> None:
+                nonlocal first_timestamp, lost_sequence
+                if not is_rtcp(data):
+                    packet = RtpPacket.parse(data)
+                    if packet.payload_type == 103:
+                        if first_timestamp is None:
+                            first_timestamp = packet.timestamp
+                        elif (
+                            packet.timestamp != first_timestamp
+                            and lost_sequence is None
+                        ):
+                            # Drop the second picture's first packet on the wire.
+                            lost_sequence = packet.sequence_number
+                            return
+                    elif (
+                        packet.payload_type == 104
+                        and unpack_from("!H", packet.payload)[0] == lost_sequence
+                    ):
+                        return
+                await send_rtp(data)
+
+            with patch.object(transport, "_send_rtp", new=simulate_loss):
+                await self.connect(sender, receiver)
+                track = receiver.getReceivers()[0].track
+                [first] = await self.receive_frames(track, 640, 480, count=1)
+                self.assertTrue(first.key_frame)
+                recovered = self.ensureIsInstance(
+                    await asyncio.wait_for(track.recv(), timeout=4), av.VideoFrame
+                )
+            self.assertIsNotNone(lost_sequence)
+            self.assertTrue(recovered.key_frame)
+            self.assertGreater(recovered.pts, 90000)
+        finally:
+            await asyncio.gather(sender.close(), receiver.close())
+
+    @asynctest
     async def test_mediaplayer_compressed_passthrough(self) -> None:
         for extension in ("mp4", "ts"):
             with (
@@ -309,6 +358,36 @@ class H265PeerConnectionTest(CodecTestCase):
                     self.assertEqual(pc2.connectionState, "connected")
                 finally:
                     await asyncio.gather(pc1.close(), pc2.close())
+                    video.stop()
+
+    @asynctest
+    async def test_mediaplayer_compressed_looping(self) -> None:
+        for extension in ("mp4", "ts"):
+            with (
+                self.subTest(extension=extension),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                path = os.path.join(tmp, f"hevc.{extension}")
+                self.create_hevc_file(path)
+                player = MediaPlayer(path, decode=False, loop=True)
+                video = player.video
+                assert video is not None
+                encoder = H265Encoder()
+                try:
+                    for index in range(25):
+                        packet = self.ensureIsInstance(
+                            await asyncio.wait_for(video.recv(), timeout=2), av.Packet
+                        )
+                        self.assertEqual(packet.dts, packet.pts)
+                        payloads, timestamp = encoder.pack(packet)
+                        self.assertEqual(timestamp, index * 3000)
+                        if index % 12 == 0:
+                            data = b"".join(map(h265_depayload, payloads))
+                            units = H265Encoder._split_bitstream(data)
+                            self.assertTrue(
+                                {32, 33, 34}.issubset(u[0] >> 1 for u in units)
+                            )
+                finally:
                     video.stop()
 
     @asynctest
@@ -378,21 +457,36 @@ class H265PeerConnectionTest(CodecTestCase):
             {"level-id": "invalid"},
         ]
         for parameters in cases:
-            with self.subTest(parameters=parameters):
-                offerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-                answerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-                try:
-                    offerer.addTrack(VideoStreamTrack())
-                    self.prefer_hevc(offerer)
-                    offer = await offerer.createOffer()
-                    parsed = SessionDescription.parse(offer.sdp)
-                    parsed.media[0].rtp.codecs[0].parameters.update(parameters)
-                    with self.assertRaisesRegex(
-                        OperationError,
-                        "Failed to set remote video description send parameters",
-                    ):
+            for with_audio in (False, True):
+                with self.subTest(parameters=parameters, with_audio=with_audio):
+                    offerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+                    answerer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+                    try:
+                        offerer.addTrack(VideoStreamTrack())
+                        self.prefer_hevc(offerer)
+                        if with_audio:
+                            offerer.addTransceiver("audio")
+                        offer = await offerer.createOffer()
+                        parsed = SessionDescription.parse(offer.sdp)
+                        parsed.media[0].rtp.codecs[0].parameters.update(parameters)
+                        tracks: list[MediaStreamTrack] = []
+                        answerer.on("track", tracks.append)
                         await answerer.setRemoteDescription(
                             RTCSessionDescription(sdp=str(parsed), type="offer")
                         )
-                finally:
-                    await asyncio.gather(offerer.close(), answerer.close())
+                        answer = SessionDescription.parse(
+                            (await answerer.createAnswer()).sdp
+                        )
+                        video = answer.media[0]
+                        self.assertEqual(video.port, 0)
+                        self.assertEqual(video.direction, "inactive")
+                        self.assertTrue(answerer.getTransceivers()[0].stopped)
+                        if with_audio:
+                            self.assertEqual(answer.media[1].kind, "audio")
+                            self.assertNotEqual(answer.media[1].port, 0)
+                        self.assertEqual(
+                            [track.kind for track in tracks],
+                            ["audio"] if with_audio else [],
+                        )
+                    finally:
+                        await asyncio.gather(offerer.close(), answerer.close())

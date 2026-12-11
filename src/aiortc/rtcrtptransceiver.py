@@ -9,7 +9,7 @@ from .rtcrtpparameters import (
 )
 from .rtcrtpreceiver import RTCRtpReceiver
 from .rtcrtpsender import RTCRtpSender
-from .sdp import DIRECTIONS, MediaDescription
+from .sdp import DIRECTIONS
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,6 @@ class RTCRtpTransceiver:
         self._bundled = False
         self._codecs: list[RTCRtpCodecParameters] = []
         self._headerExtensions: list[RTCRtpHeaderExtensionParameters] = []
-        self._remote_media: Optional[MediaDescription] = None
 
     @property
     def currentDirection(self) -> Optional[str]:

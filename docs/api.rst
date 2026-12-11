@@ -15,6 +15,9 @@ WebRTC
    .. autoclass:: RTCBundlePolicy()
       :members:
 
+   .. autoclass:: RTCIceTransportPolicy()
+      :members:
+
    .. autoclass:: RTCConfiguration
       :members:
 
@@ -24,7 +27,7 @@ Interactive Connectivity Establishment (ICE)
    .. autoclass:: RTCIceCandidate
       :members:
 
-   .. autoclass:: RTCIceGatherer
+   .. autoclass:: RTCIceGatherer(iceServers=None, iceTransportPolicy=RTCIceTransportPolicy.ALL)
       :members:
 
    .. autoclass:: RTCIceTransport
@@ -113,17 +116,30 @@ Statistics
 
    .. autoclass:: RTCStatsReport()
 
+   .. autoclass:: RTCIceCandidatePairStats()
+      :members:
+      :inherited-members:
+
+   .. autoclass:: RTCIceCandidateStats()
+      :members:
+      :inherited-members:
+
    .. autoclass:: RTCInboundRtpStreamStats()
       :members:
+      :inherited-members:
 
    .. autoclass:: RTCOutboundRtpStreamStats()
       :members:
+      :inherited-members:
 
    .. autoclass:: RTCRemoteInboundRtpStreamStats()
       :members:
+      :inherited-members:
 
    .. autoclass:: RTCRemoteOutboundRtpStreamStats()
       :members:
+      :inherited-members:
 
    .. autoclass:: RTCTransportStats()
       :members:
+      :inherited-members:

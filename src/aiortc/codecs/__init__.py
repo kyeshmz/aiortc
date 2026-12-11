@@ -12,16 +12,17 @@ from ..rtcrtpparameters import (
 from .base import Decoder, Encoder
 from .g711 import PcmaDecoder, PcmaEncoder, PcmuDecoder, PcmuEncoder
 from .g722 import G722Decoder, G722Encoder
-from .h264 import H264Decoder, H264Encoder, h264_depayload
+from .h264 import H264Decoder, H264Encoder, h264_depayload, h264_is_keyframe
 from .h265 import (
     H265_PARAMETERS,
     H265Decoder,
     H265Encoder,
     h265_depayload,
+    h265_is_keyframe,
     parse_h265_parameters,
 )
 from .opus import OpusDecoder, OpusEncoder
-from .vpx import Vp8Decoder, Vp8Encoder, vp8_depayload
+from .vpx import Vp8Decoder, Vp8Encoder, vp8_depayload, vp8_is_keyframe
 
 # The clockrate for G.722 is 8kHz even though the sampling rate is 16kHz.
 # See https://datatracker.ietf.org/doc/html/rfc3551
@@ -196,6 +197,21 @@ def get_encoder(codec: RTCRtpCodecParameters) -> Encoder:
         return Vp8Encoder()
     else:
         raise ValueError(f"No encoder found for MIME type `{mimeType}`")
+
+
+def is_keyframe(codec: RTCRtpCodecParameters, data: bytes) -> bool:
+    """
+    Check whether an encoded video frame is a keyframe, i.e. can be decoded
+    without references to previous frames.
+    """
+    if codec.name == "H264":
+        return h264_is_keyframe(data)
+    elif codec.name == "H265":
+        return h265_is_keyframe(data)
+    elif codec.name == "VP8":
+        return vp8_is_keyframe(data)
+    else:
+        raise ValueError(f"No keyframe detection for codec `{codec.name}`")
 
 
 def is_rtx(codec: Union[RTCRtpCodecCapability, RTCRtpCodecParameters]) -> bool:

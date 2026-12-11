@@ -1,6 +1,7 @@
 import asyncio
 import enum
 import hmac
+import itertools
 import logging
 import math
 import os
@@ -8,6 +9,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from struct import error as StructError
 from struct import pack, unpack_from
 from typing import ClassVar, Deque, Optional, Union, cast
 
@@ -72,6 +74,11 @@ SCTP_TSN_MODULO = 2**32
 
 RECONFIG_MAX_STREAMS = 135
 
+# Re-configuration results (RFC 6525 section 4.4).
+RECONFIG_RESULT_SUCCESS_NOTHING_TO_DO = 0
+RECONFIG_RESULT_SUCCESS_PERFORMED = 1
+RECONFIG_RESULT_IN_PROGRESS = 6
+
 # parameters
 SCTP_STATE_COOKIE = 0x0007
 SCTP_STR_RESET_OUT_REQUEST = 0x000D
@@ -109,6 +116,12 @@ def decode_params(body: bytes) -> list[tuple[int, bytes]]:
     pos = 0
     while pos <= len(body) - 4:
         param_type, param_length = unpack_from("!HH", body, pos)
+
+        # The length includes the 4-byte parameter header (RFC 9260 section 3.2.1).
+        if param_length < 4 or pos + param_length > len(body):
+            raise ValueError(
+                f"SCTP parameter has an invalid length of {param_length} bytes"
+            )
         params.append((param_type, body[pos + 4 : pos + param_length]))
         pos += param_length + padl(param_length)
     return params
@@ -187,6 +200,8 @@ class DataChunk(Chunk):
     _abandoned: bool
     _book_size: int
     _expiry: Optional[float]
+    # Whether the chunk is counted in the flight size.
+    _in_flight: bool
     _max_retransmits: Optional[int]
     _misses: int
     _retransmit: bool
@@ -195,7 +210,7 @@ class DataChunk(Chunk):
 
     def __init__(self, flags: int = 0, body: Optional[bytes] = None) -> None:
         self.flags = flags
-        if body:
+        if body is not None:
             (self.tsn, self.stream_id, self.stream_seq, self.protocol) = unpack_from(
                 "!LHHL", body
             )
@@ -243,7 +258,7 @@ class ForwardTsnChunk(Chunk):
     def __init__(self, flags: int = 0, body: Optional[bytes] = None) -> None:
         self.flags = flags
         self.streams: list[tuple[int, int]] = []
-        if body:
+        if body is not None:
             self.cumulative_tsn = unpack_from("!L", body, 0)[0]
             pos = 4
             while pos < len(body):
@@ -279,7 +294,7 @@ class HeartbeatAckChunk(BaseParamsChunk):
 class BaseInitChunk(Chunk):
     def __init__(self, flags: int = 0, body: Optional[bytes] = None) -> None:
         self.flags = flags
-        if body:
+        if body is not None:
             (
                 self.initiate_tag,
                 self.advertised_rwnd,
@@ -329,7 +344,7 @@ class SackChunk(Chunk):
         self.flags = flags
         self.gaps = []
         self.duplicates = []
-        if body:
+        if body is not None:
             (
                 self.cumulative_tsn,
                 self.advertised_rwnd,
@@ -377,7 +392,7 @@ class ShutdownChunk(Chunk):
 
     def __init__(self, flags: int = 0, body: Optional[bytes] = None) -> None:
         self.flags = flags
-        if body:
+        if body is not None:
             self.cumulative_tsn = unpack_from("!L", body)[0]
         else:
             self.cumulative_tsn = 0
@@ -452,7 +467,12 @@ def parse_packet(data: bytes) -> tuple[int, int, int, list[Chunk]]:
         chunk_body = data[pos + SCTP_CHUNK_HEADER_LENGTH : pos + chunk_length]
         chunk_cls = CHUNK_TYPES.get(chunk_type)
         if chunk_cls:
-            chunks.append(chunk_cls(flags=chunk_flags, body=chunk_body))
+            try:
+                chunks.append(chunk_cls(flags=chunk_flags, body=chunk_body))
+            except StructError:
+                raise ValueError(
+                    f"SCTP chunk of type {chunk_type} has a truncated value"
+                ) from None
         pos += chunk_length + padl(chunk_length)
     return source_port, destination_port, verification_tag, chunks
 
@@ -570,7 +590,9 @@ class InboundStream:
 
         self.reassembly.insert(0, chunk)
 
-    def pop_messages(self) -> Iterator[tuple[int, int, bytes]]:
+    def pop_messages(
+        self, on_ordered_delivery: Optional[Callable[[DataChunk], None]] = None
+    ) -> Iterator[tuple[int, int, bytes]]:
         pos = 0
         start_pos = None
         while pos < len(self.reassembly):
@@ -604,7 +626,11 @@ class InboundStream:
                 )
                 if ordered and chunk.stream_seq == self.sequence_number:
                     self.sequence_number = uint16_add(self.sequence_number, 1)
+                if ordered and on_ordered_delivery is not None:
+                    on_ordered_delivery(chunk)
                 pos = start_pos
+                # The next chunk starts a new message.
+                start_pos = None
                 yield (chunk.stream_id, chunk.protocol, user_data)
             else:
                 pos += 1
@@ -614,17 +640,38 @@ class InboundStream:
     def prune_chunks(self, tsn: int) -> int:
         """
         Prune chunks up to the given TSN.
+
+        A message whose fragments are received up to the given TSN and continue
+        after it is kept, as it is not missing any TSN up to the given TSN
+        (RFC 3758 section 3.6).
         """
         pos = -1
-        size = 0
         for i, chunk in enumerate(self.reassembly):
             if uint32_gte(tsn, chunk.tsn):
                 pos = i
-                size += len(chunk.user_data)
             else:
                 break
 
-        self.reassembly = self.reassembly[pos + 1 :]
+        # Fragments have consecutive TSNs (RFC 9260 section 6.9), so look back
+        # from the given TSN for the first fragment of the message.
+        start = pos + 1
+        if (
+            pos >= 0
+            and self.reassembly[pos].tsn == tsn
+            and not (self.reassembly[pos].flags & SCTP_DATA_LAST_FRAG)
+        ):
+            expected_tsn = tsn
+            for i in range(pos, -1, -1):
+                chunk = self.reassembly[i]
+                if chunk.tsn != expected_tsn:
+                    break
+                if chunk.flags & SCTP_DATA_FIRST_FRAG:
+                    start = i
+                    break
+                expected_tsn = tsn_minus_one(expected_tsn)
+
+        size = sum(len(chunk.user_data) for chunk in self.reassembly[:start])
+        self.reassembly = self.reassembly[start:]
         return size
 
 
@@ -691,7 +738,8 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         self._fast_recovery_exit = None
         self._fast_recovery_transmit = False
         self._forward_tsn_chunk: Optional[ForwardTsnChunk] = None
-        self._forward_tsn_streams: dict[int, int] = {}
+        # Stream sequence number and TSN of the last abandoned chunk per stream.
+        self._forward_tsn_streams: dict[int, tuple[int, int]] = {}
         self._flight_size = 0
         self._local_tsn = random32()
         self._last_sacked_tsn = tsn_minus_one(self._local_tsn)
@@ -703,11 +751,14 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         self._sent_queue: Deque[DataChunk] = deque()
 
         # reconfiguration
+        self._reconfig_deferred: Optional[StreamResetOutgoingParam] = None
+        self._reconfig_failures = 0
+        self._reconfig_handle: Optional[asyncio.TimerHandle] = None
+        self._reconfig_in_progress = False
         self._reconfig_queue: list[int] = []
         self._reconfig_request: Optional[StreamResetOutgoingParam] = None
         self._reconfig_request_seq = self._local_tsn
         self._reconfig_response_seq = 0
-        self._reconfig_reset_pending: Optional[StreamResetOutgoingParam] = None
 
         # rtt calculation
         self._srtt: Optional[float] = None
@@ -725,6 +776,8 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
         # data channels
         self._data_channel_id: Optional[int] = None
+        self._data_channel_inbound_reset: set[int] = set()
+        self._data_channel_outbound_reset: set[int] = set()
         self._data_channel_queue: DataChannelQueue = deque()
         self._data_channels: dict[int, RTCDataChannel] = {}
 
@@ -829,6 +882,24 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         except ConnectionError:
             pass
 
+    def _build_init_ack(self, initiate_tag: int) -> InitAckChunk:
+        """
+        Build an INIT ACK chunk from the association's parameters.
+        """
+        init_ack = InitAckChunk()
+        init_ack.initiate_tag = initiate_tag
+        init_ack.advertised_rwnd = self._advertised_rwnd
+        init_ack.outbound_streams = self._outbound_streams_count
+        init_ack.inbound_streams = self._inbound_streams_max
+        init_ack.initial_tsn = self._local_tsn
+        self._set_extensions(init_ack.params)
+
+        # Generate the State Cookie.
+        cookie = pack("!L", self._get_timestamp())
+        cookie += hmac.new(self._hmac_key, cookie, "sha1").digest()
+        init_ack.params.append((SCTP_STATE_COOKIE, cookie))
+        return init_ack
+
     async def _init(self) -> None:
         """
         Initialize the association.
@@ -847,9 +918,26 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         self._set_state(self.State.COOKIE_WAIT)
 
     def _flight_size_decrease(self, chunk: DataChunk) -> None:
-        self._flight_size = max(0, self._flight_size - chunk._book_size)
+        """
+        Stop counting a chunk in the flight size.
+
+        This does nothing if the chunk is not in flight, so it is safe to call
+        whenever a chunk is acknowledged, abandoned or marked for
+        retransmission, even if an earlier event already released it.
+        """
+        if chunk._in_flight:
+            chunk._in_flight = False
+            self._flight_size -= chunk._book_size
 
     def _flight_size_increase(self, chunk: DataChunk) -> None:
+        """
+        Start counting a chunk in the flight size, as it is sent or resent.
+
+        New chunks are unsent, and chunks marked for retransmission have
+        already been removed from flight size (RFC 9260 section 1.3).
+        """
+        assert not chunk._in_flight
+        chunk._in_flight = True
         self._flight_size += chunk._book_size
 
     def _get_extensions(self, params: list[tuple[int, bytes]]) -> None:
@@ -883,6 +971,8 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         return self._inbound_streams[stream_id]
 
     def _get_timestamp(self) -> int:
+        # The State Cookie is sent to the peer, so it must not reveal the system
+        # uptime (RFC 9260 section 5.1.3).
         return int(time.time())
 
     async def _handle_data(self, data: bytes) -> None:
@@ -894,15 +984,19 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         except ValueError:
             return
 
-        # is this an init?
+        # Check whether this is an INIT.
         init_chunk = len([x for x in chunks if isinstance(x, InitChunk)])
         if init_chunk:
-            assert len(chunks) == 1
+            # An INIT bundled with other chunks is silently discarded
+            # (RFC 9260 section 12.3).
+            if len(chunks) != 1:
+                self.__log_debug("x INIT chunk is bundled with other chunks")
+                return
             expected_tag = 0
         else:
             expected_tag = self._local_verification_tag
 
-        # verify tag
+        # Check the verification tag.
         if verification_tag != expected_tag:
             self.__log_debug(
                 "Bad verification tag %d vs %d", verification_tag, expected_tag
@@ -910,22 +1004,20 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             return
 
         # handle chunks
+        last_received_tsn = self._last_received_tsn
         for chunk in chunks:
             await self._receive_chunk(chunk)
 
         # Delivery markers only protect skips while a receive gap remains.
-        self._inbound_stream_last_delivered_tsn = {
-            stream_id: tsn
-            for stream_id, tsn in self._inbound_stream_last_delivered_tsn.items()
-            if uint32_gt(tsn, self._last_received_tsn)
-        }
-
-        if self._reconfig_reset_pending is not None and uint32_gte(
-            self._last_received_tsn, self._reconfig_reset_pending.last_tsn
+        if (
+            self._inbound_stream_last_delivered_tsn
+            and last_received_tsn != self._last_received_tsn
         ):
-            param = self._reconfig_reset_pending
-            self._reconfig_reset_pending = None
-            await self._receive_reconfig_param(param)
+            self._inbound_stream_last_delivered_tsn = {
+                stream_id: tsn
+                for stream_id, tsn in self._inbound_stream_last_delivered_tsn.items()
+                if uint32_gt(tsn, self._last_received_tsn)
+            }
 
         # send SACK if needed
         if self._sack_needed:
@@ -944,23 +1036,34 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         abandon = (
             chunk._max_retransmits is not None
             and chunk._sent_count > chunk._max_retransmits
-        ) or (chunk._expiry is not None and chunk._expiry < time.time())
+        ) or (chunk._expiry is not None and chunk._expiry < time.monotonic())
         if not abandon:
             return False
 
-        chunks = [*self._sent_queue, *self._outbound_queue]
-        first_pos = last_pos = chunks.index(chunk)
-        while first_pos > 0 and not (chunks[first_pos].flags & SCTP_DATA_FIRST_FRAG):
-            first_pos -= 1
-        while last_pos < len(chunks) - 1 and not (
-            chunks[last_pos].flags & SCTP_DATA_LAST_FRAG
-        ):
-            last_pos += 1
-        for ochunk in chunks[first_pos : last_pos + 1]:
-            if ochunk._sent_count and not ochunk._acked and not ochunk._retransmit:
-                self._flight_size_decrease(ochunk)
+        # Abandoned chunks are no longer outstanding (RFC 3758 section 3.5).
+        chunk_pos = self._sent_queue.index(chunk)
+        for pos in range(chunk_pos, -1, -1):
+            ochunk = self._sent_queue[pos]
             ochunk._abandoned = True
             ochunk._retransmit = False
+            self._flight_size_decrease(ochunk)
+            if ochunk.flags & SCTP_DATA_FIRST_FRAG:
+                break
+        # Abandon the following fragments too, including those not sent yet
+        # (RFC 3758 section 3.5 A3). They are at the end of the sent queue,
+        # then at the start of the outbound queue.
+        fragments = itertools.chain(
+            itertools.islice(self._sent_queue, chunk_pos, None), self._outbound_queue
+        )
+        # _send queues the whole message before any fragment can be sent.
+        # Acknowledging DATA cumulatively retires the queue prefix only.
+        while True:
+            ochunk = next(fragments)
+            ochunk._abandoned = True
+            ochunk._retransmit = False
+            self._flight_size_decrease(ochunk)
+            if ochunk.flags & SCTP_DATA_LAST_FRAG:
+                break
 
         return True
 
@@ -995,26 +1098,27 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         """
         await self._data_channel_receive(stream_id, pp_id, data)
 
-    def _pop_inbound_messages(self, stream_id: int) -> list[tuple[int, int, bytes]]:
-        stream = self._inbound_streams[stream_id]
-        chunks = list(stream.reassembly)
-        messages = list(stream.pop_messages())
-        if messages:
-            remaining = {chunk.tsn for chunk in stream.reassembly}
-            for chunk in chunks:
-                if chunk.tsn not in remaining and not (
-                    chunk.flags & SCTP_DATA_UNORDERED
-                ):
-                    self._inbound_stream_last_delivered_tsn[stream_id] = chunk.tsn
-        return messages
-
     async def _receive_chunk(self, chunk: Chunk) -> None:
         """
         Handle an incoming chunk.
         """
         self.__log_debug("< %s", chunk)
 
-        # common
+        # DATA chunks, and the FORWARD TSN chunks which skip them, are only
+        # received in these states (RFC 9260 section 6).
+        if isinstance(
+            chunk, (DataChunk, ForwardTsnChunk)
+        ) and self._association_state not in (
+            self.State.ESTABLISHED,
+            self.State.SHUTDOWN_PENDING,
+            self.State.SHUTDOWN_SENT,
+        ):
+            self.__log_debug(
+                "x %s discarded in state %s", chunk, self._association_state
+            )
+            return
+
+        # Chunks handled in any state.
         if isinstance(chunk, DataChunk):
             await self._receive_data_chunk(chunk)
         elif isinstance(chunk, SackChunk):
@@ -1048,9 +1152,35 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             for param in chunk.params:
                 cls = RECONFIG_PARAM_TYPES.get(param[0])
                 if cls is not None:
-                    await self._receive_reconfig_param(cls.parse(param[1]))
+                    try:
+                        reconfig_param = cls.parse(param[1])
+                    except StructError:
+                        self.__log_debug("x RE-CONFIG parameter is truncated")
+                        continue
+                    await self._receive_reconfig_param(reconfig_param)
 
-        # an INIT may collide with our own, see RFC 9260 section 5.2.1
+        elif (
+            isinstance(chunk, InitChunk)
+            and self._association_state == self.State.SHUTDOWN_ACK_SENT
+        ):
+            # The INIT is discarded and the SHUTDOWN ACK sent again
+            # (RFC 9260 section 9.2).
+            self.__log_debug("x INIT chunk discarded during shutdown")
+            await self._send_chunk(ShutdownAckChunk())
+        elif isinstance(chunk, InitChunk) and self._association_state in (
+            self.State.ESTABLISHED,
+            self.State.SHUTDOWN_PENDING,
+            self.State.SHUTDOWN_RECEIVED,
+            self.State.SHUTDOWN_SENT,
+        ):
+            # An unexpected INIT is answered with a new tag but does not change
+            # the association, which is never restarted (RFC 9260 section 5.2.2).
+            self.__log_debug("x Unexpected INIT chunk, association not restarted")
+            await self._send_chunk(
+                self._build_init_ack(random32()), verification_tag=chunk.initiate_tag
+            )
+
+        # An INIT may collide with our own (RFC 9260 section 5.2.1).
         elif isinstance(chunk, InitChunk):
             self._last_received_tsn = tsn_minus_one(chunk.initial_tsn)
             self._reconfig_response_seq = tsn_minus_one(chunk.initial_tsn)
@@ -1070,19 +1200,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                 self._outbound_streams_count, chunk.inbound_streams
             )
 
-            init_ack = InitAckChunk()
-            init_ack.initiate_tag = self._local_verification_tag
-            init_ack.advertised_rwnd = self._advertised_rwnd
-            init_ack.outbound_streams = self._outbound_streams_count
-            init_ack.inbound_streams = self._inbound_streams_max
-            init_ack.initial_tsn = self._local_tsn
-            self._set_extensions(init_ack.params)
-
-            # generate state cookie
-            cookie = pack("!L", self._get_timestamp())
-            cookie += hmac.new(self._hmac_key, cookie, "sha1").digest()
-            init_ack.params.append((SCTP_STATE_COOKIE, cookie))
-            await self._send_chunk(init_ack)
+            await self._send_chunk(self._build_init_ack(self._local_verification_tag))
         elif isinstance(chunk, CookieEchoChunk):
             # check state cookie MAC
             cookie = chunk.body
@@ -1117,6 +1235,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                     echo = CookieEchoChunk(body=v)
                     break
             else:
+                # A State Cookie is mandatory (RFC 9260 section 5.1).
                 self._remote_verification_tag = chunk.initiate_tag
                 abort = AbortChunk()
                 abort.params.append(
@@ -1175,14 +1294,19 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         Handle a DATA chunk.
         """
         # Serial ordering is undefined at exactly half the TSN range (RFC 1982).
-        if (
-            chunk.tsn - self._last_received_tsn
-        ) % SCTP_TSN_MODULO == SCTP_TSN_MODULO // 2:
+        distance = (chunk.tsn - self._last_received_tsn) % SCTP_TSN_MODULO
+        if distance == SCTP_TSN_MODULO // 2:
             return
 
         self._sack_needed = True
 
-        # mark as received
+        # A TSN beyond the 16-bit Gap Ack Block offsets cannot be acknowledged, so
+        # the chunk is dropped and left out of the SACK (RFC 9260 section 6.2).
+        if 0xFFFF < distance < SCTP_TSN_MODULO // 2:
+            self.__log_debug("x DATA chunk TSN %d is too far ahead", chunk.tsn)
+            return
+
+        # Mark the TSN as received.
         if self._mark_received(chunk.tsn):
             return
 
@@ -1192,9 +1316,11 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         # defragment data
         inbound_stream.add_chunk(chunk)
         self._advertised_rwnd -= len(chunk.user_data)
-        for message in self._pop_inbound_messages(chunk.stream_id):
+        for message in inbound_stream.pop_messages(self._record_inbound_delivery):
             self._advertised_rwnd += len(message[2])
             await self._receive(*message)
+
+        await self._reset_deferred_streams()
 
     async def _receive_forward_tsn_chunk(self, chunk: ForwardTsnChunk) -> None:
         """
@@ -1203,8 +1329,12 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         self._sack_needed = True
 
         # it's a duplicate
-        if uint32_gte(self._last_received_tsn, chunk.cumulative_tsn):
+        if not uint32_gt(chunk.cumulative_tsn, self._last_received_tsn):
             return
+
+        skipped_tsns = (
+            chunk.cumulative_tsn - self._last_received_tsn
+        ) % SCTP_TSN_MODULO
 
         def is_obsolete(x: int) -> bool:
             return uint32_gt(x, self._last_received_tsn)
@@ -1232,9 +1362,15 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                 continue
             inbound_stream = self._get_inbound_stream(stream_id)
 
-            # advance sequence number and perform delivery
-            inbound_stream.sequence_number = uint16_add(stream_seq, 1)
-            for message in self._pop_inbound_messages(stream_id):
+            # A FORWARD TSN can report a message again (RFC 3758 section 3.6).
+            # A jump past half the SSN range must skip at least as many TSNs.
+            sequence_number = uint16_add(stream_seq, 1)
+            advance = (sequence_number - inbound_stream.sequence_number) & 0xFFFF
+            if uint16_gt(sequence_number, inbound_stream.sequence_number) or (
+                0 < advance <= skipped_tsns
+            ):
+                inbound_stream.sequence_number = sequence_number
+            for message in inbound_stream.pop_messages(self._record_inbound_delivery):
                 self._advertised_rwnd += len(message[2])
                 await self._receive(*message)
 
@@ -1244,14 +1380,39 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                 self._last_received_tsn
             )
 
-    async def _receive_sack_chunk(self, chunk: SackChunk) -> None:
+        await self._reset_deferred_streams()
+
+    async def _receive_sack_chunk(
+        self, chunk: SackChunk, *, measure_rtt: bool = True
+    ) -> None:
         """
         Handle a SACK chunk.
         """
         if uint32_gt(self._last_sacked_tsn, chunk.cumulative_tsn):
             return
 
-        received_time = time.time()
+        # Gap Ack Blocks acknowledge TSNs above the Cumulative TSN Ack, from their
+        # start to their end (RFC 9260 section 3.3.4).
+        if any(start < 1 or start > end for start, end in chunk.gaps):
+            self.__log_debug("x SACK chunk has an invalid Gap Ack Block")
+            return
+
+        # Acknowledging a TSN which was not sent aborts the association
+        # (RFC 9260 section 12.4). The outbound queue only holds unsent chunks.
+        if self._outbound_queue:
+            highest_sent_tsn = tsn_minus_one(self._outbound_queue[0].tsn)
+        else:
+            highest_sent_tsn = tsn_minus_one(self._local_tsn)
+        highest_acked_tsn = (
+            chunk.cumulative_tsn + max((end for _, end in chunk.gaps), default=0)
+        ) % SCTP_TSN_MODULO
+        if uint32_gt(highest_acked_tsn, highest_sent_tsn):
+            self.__log_debug("x SACK chunk acknowledges TSN %d", highest_acked_tsn)
+            await self._abort()
+            self._set_state(self.State.CLOSED)
+            return
+
+        received_time = time.monotonic()
         self._last_sacked_tsn = chunk.cumulative_tsn
         cwnd_fully_utilized = self._flight_size >= self._cwnd
         done = 0
@@ -1265,34 +1426,38 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             done += 1
             if not schunk._acked and not schunk._abandoned:
                 done_bytes += schunk._book_size
-                self._flight_size_decrease(schunk)
+            self._flight_size_decrease(schunk)
 
             # update RTO estimate
-            if done == 1 and schunk._sent_count == 1:
+            if measure_rtt and done == 1 and schunk._sent_count == 1:
                 self._update_rto(received_time - schunk._sent_time)
 
-        # handle gap blocks
+        # Handle the Gap Ack Blocks.
         loss = False
         if chunk.gaps:
+            # Offsets covered by an earlier block are skipped, so each TSN in flight
+            # is added once however many blocks overlap.
             seen = set()
-            for gap in chunk.gaps:
-                for pos in range(gap[0], gap[1] + 1):
-                    highest_seen_tsn = (chunk.cumulative_tsn + pos) % SCTP_TSN_MODULO
-                    seen.add(highest_seen_tsn)
+            covered = 0
+            for start, end in sorted(chunk.gaps):
+                for pos in range(max(start, covered + 1), end + 1):
+                    seen.add((chunk.cumulative_tsn + pos) % SCTP_TSN_MODULO)
+                covered = max(covered, end)
 
-            # determined Highest TSN Newly Acked (HTNA)
+            # Determine the Highest TSN Newly Acknowledged (RFC 9260 section 7.2.4).
             highest_newly_acked = chunk.cumulative_tsn
             for schunk in self._sent_queue:
-                if uint32_gt(schunk.tsn, highest_seen_tsn):
+                if uint32_gt(schunk.tsn, highest_acked_tsn):
                     break
-                if schunk.tsn in seen and not schunk._acked:
-                    schunk._acked = True
-                    if not schunk._abandoned:
-                        done_bytes += schunk._book_size
-                        self._flight_size_decrease(schunk)
-                    highest_newly_acked = schunk.tsn
+                if schunk.tsn in seen:
+                    if not schunk._acked:
+                        if not schunk._abandoned:
+                            done_bytes += schunk._book_size
+                        schunk._acked = True
+                        highest_newly_acked = schunk.tsn
+                    self._flight_size_decrease(schunk)
 
-            # strike missing chunks prior to HTNA
+            # Count a miss for each missing TSN below it.
             for schunk in self._sent_queue:
                 if uint32_gt(schunk.tsn, highest_newly_acked):
                     break
@@ -1352,69 +1517,112 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         self.__log_debug("<< %s", param)
 
         if isinstance(param, StreamResetOutgoingParam):
-            if uint32_gt(param.last_tsn, self._last_received_tsn):
-                self._reconfig_reset_pending = param
+            if param.request_sequence != self._reconfig_response_seq:
+                self._reconfig_deferred = param
+                self._reconfig_response_seq = param.request_sequence
+                await self._reset_deferred_streams()
+            elif self._reconfig_deferred is None:
+                # A retransmitted request is answered again (RFC 6525 section 5.2.1).
                 await self._send_reconfig_param(
                     StreamResetResponseParam(
-                        response_sequence=param.request_sequence, result=6
+                        response_sequence=param.request_sequence,
+                        result=RECONFIG_RESULT_SUCCESS_PERFORMED,
                     )
                 )
-                return
 
-            # mark closed inbound streams
-            for stream_id in param.streams:
-                self._inbound_streams.pop(stream_id, None)
-                self._inbound_stream_last_delivered_tsn.pop(stream_id, None)
-
-                # close data channel
-                channel = self._data_channels.get(stream_id)
-                if channel:
-                    self._data_channel_close(channel)
-
-            # send response
-            response_param = StreamResetResponseParam(
-                response_sequence=param.request_sequence, result=1
-            )
-            self._reconfig_response_seq = param.request_sequence
-
-            await self._send_reconfig_param(response_param)
+            if self._reconfig_deferred is not None:
+                await self._send_reconfig_param(
+                    StreamResetResponseParam(
+                        response_sequence=param.request_sequence,
+                        result=RECONFIG_RESULT_IN_PROGRESS,
+                    )
+                )
         elif isinstance(param, StreamAddOutgoingParam):
             # increase inbound streams
             self._inbound_streams_count += param.new_streams
 
             # send response
             response_param = StreamResetResponseParam(
-                response_sequence=param.request_sequence, result=1
+                response_sequence=param.request_sequence,
+                result=RECONFIG_RESULT_SUCCESS_PERFORMED,
             )
             self._reconfig_response_seq = param.request_sequence
 
             await self._send_reconfig_param(response_param)
         else:
-            if (
-                self._reconfig_request
-                and param.response_sequence == self._reconfig_request.request_sequence
-                and param.result in (0, 1)
-            ):
-                request = self._reconfig_request
+            request = self._reconfig_request
+            if request and param.response_sequence == request.request_sequence:
+                self._reconfig_timer_cancel()
+
+                # The peer has not reset the streams yet, so the request is
+                # sent again later (RFC 6525 section 5.2.7 H2).
+                if param.result == RECONFIG_RESULT_IN_PROGRESS:
+                    self._reconfig_timer_start()
+                    self._reconfig_in_progress = True
+                    return
+
                 self._reconfig_request = None
-                for stream_id in request.streams:
-                    self._outbound_stream_seq.pop(stream_id, None)
-                    self._forward_tsn_streams.pop(stream_id, None)
-                if self._forward_tsn_chunk is not None:
-                    self._forward_tsn_chunk.streams = list(
-                        self._forward_tsn_streams.items()
-                    )
 
-                # RFC 6525 requires the peer to consume last_tsn before success.
-                # Retire that data too, so a lost SACK cannot revive old skips.
-                sack = SackChunk()
-                sack.cumulative_tsn = request.last_tsn
-                await self._receive_sack_chunk(sack)
-
+                # Reset the streams only on success (RFC 6525 section 5.2.7 H3 and H4).
+                # Otherwise the data channels close at once, as the application asked.
+                reset = param.result in (
+                    RECONFIG_RESULT_SUCCESS_NOTHING_TO_DO,
+                    RECONFIG_RESULT_SUCCESS_PERFORMED,
+                )
                 for stream_id in request.streams:
-                    self._data_channel_closed(stream_id)
+                    if reset:
+                        self._forward_tsn_streams.pop(stream_id, None)
+                        self._outbound_stream_seq.pop(stream_id, None)
+                        self._data_channel_outbound_reset.add(stream_id)
+                        self._data_channel_reset(stream_id)
+                    else:
+                        self._data_channel_closed(stream_id)
+
+                # A successful reset confirms the peer consumed the boundary
+                # (RFC 6525 section 5.2.2). Retire it even if the SACK was lost.
+                if reset and uint32_gt(request.last_tsn, self._last_sacked_tsn):
+                    sack = SackChunk()
+                    sack.cumulative_tsn = request.last_tsn
+                    await self._receive_sack_chunk(sack, measure_rtt=False)
 
                 await self._transmit_reconfig()
+
+    def _record_inbound_delivery(self, chunk: DataChunk) -> None:
+        if uint32_gt(chunk.tsn, self._last_received_tsn):
+            last_tsn = self._inbound_stream_last_delivered_tsn.get(chunk.stream_id)
+            if last_tsn is None or uint32_gt(chunk.tsn, last_tsn):
+                self._inbound_stream_last_delivered_tsn[chunk.stream_id] = chunk.tsn
+
+    async def _reset_deferred_streams(self) -> None:
+        """
+        Reset the streams of the peer's last request once their data is received.
+        """
+        # The reset waits for the data sent before the request, and is reported
+        # as soon as it is done (RFC 6525 section 5.2.2 E2 and E5).
+        request = self._reconfig_deferred
+        if request is not None and uint32_gte(
+            self._last_received_tsn, request.last_tsn
+        ):
+            self._reconfig_deferred = None
+
+            # mark closed inbound streams
+            for stream_id in request.streams:
+                self._inbound_streams.pop(stream_id, None)
+                self._inbound_stream_last_delivered_tsn.pop(stream_id, None)
+
+                # close data channel
+                channel = self._data_channels.get(stream_id)
+                if channel:
+                    self._data_channel_inbound_reset.add(stream_id)
+                    self._data_channel_close(channel)
+                    self._data_channel_reset(stream_id)
+
+            await self._send_reconfig_param(
+                StreamResetResponseParam(
+                    response_sequence=request.request_sequence,
+                    result=RECONFIG_RESULT_SUCCESS_PERFORMED,
+                )
+            )
 
     async def _send(
         self,
@@ -1456,6 +1664,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             chunk._acked = False
             chunk._book_size = len(chunk.user_data)
             chunk._expiry = expiry
+            chunk._in_flight = False
             chunk._max_retransmits = max_retransmits
             chunk._misses = 0
             chunk._retransmit = False
@@ -1472,16 +1681,24 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         # transmit outbound data
         await self._transmit()
 
-    async def _send_chunk(self, chunk: Chunk) -> None:
+    async def _send_chunk(
+        self, chunk: Chunk, verification_tag: Optional[int] = None
+    ) -> None:
         """
         Transmit a chunk (no bundling for now).
+
+        The packet carries the peer's verification tag unless another is given.
         """
         self.__log_debug("> %s", chunk)
         await self.__transport._send_data(
             serialize_packet(
                 self._local_port,
                 self._remote_port,
-                self._remote_verification_tag,
+                (
+                    self._remote_verification_tag
+                    if verification_tag is None
+                    else verification_tag
+                ),
                 chunk,
             )
         )
@@ -1538,6 +1755,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                     channel._setReadyState("open")
             asyncio.ensure_future(self._data_channel_flush())
         elif state == self.State.CLOSED:
+            self._reconfig_timer_cancel()
             self._t1_cancel()
             self._t2_cancel()
             self._t3_cancel()
@@ -1552,6 +1770,44 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             self.remove_all_listeners()
 
     # timers
+
+    def _reconfig_timer_cancel(self) -> None:
+        if self._reconfig_handle is not None:
+            self.__log_debug("- RECONFIG cancel")
+            self._reconfig_handle.cancel()
+            self._reconfig_handle = None
+
+    def _reconfig_timer_expired(self) -> None:
+        assert self._reconfig_request is not None
+        self._reconfig_handle = None
+
+        # Sending the request again after an "In progress" response is not a
+        # failure (RFC 6525 section 5.2.7 H2).
+        if self._reconfig_in_progress:
+            self._reconfig_in_progress = False
+        else:
+            self._reconfig_failures += 1
+        self.__log_debug("x RECONFIG expired %d", self._reconfig_failures)
+
+        if self._reconfig_failures > SCTP_MAX_ASSOCIATION_RETRANS:
+            self._set_state(self.State.CLOSED)
+        else:
+            asyncio.ensure_future(self._send_reconfig_param(self._reconfig_request))
+
+            # The timer backs off exponentially (RFC 6525 section 5.1.1).
+            delay = min(self._rto * 2**self._reconfig_failures, SCTP_RTO_MAX)
+            self._reconfig_handle = self._loop.call_later(
+                delay, self._reconfig_timer_expired
+            )
+
+    def _reconfig_timer_start(self) -> None:
+        assert self._reconfig_handle is None
+        self._reconfig_failures = 0
+        self._reconfig_in_progress = False
+        self.__log_debug("- RECONFIG start")
+        self._reconfig_handle = self._loop.call_later(
+            self._rto, self._reconfig_timer_expired
+        )
 
     def _t1_cancel(self) -> None:
         if self._t1_handle is not None:
@@ -1613,11 +1869,12 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         for chunk in self._sent_queue:
             if not self._maybe_abandon(chunk):
                 chunk._retransmit = True
+            # Chunks awaiting retransmission are not outstanding (RFC 9260 section 1.3).
+            self._flight_size_decrease(chunk)
         self._update_advanced_peer_ack_point()
 
         # adjust congestion window
         self._fast_recovery_exit = None
-        self._flight_size = 0
         self._partial_bytes_acked = 0
 
         self._ssthresh = max(self._cwnd // 2, 4 * USERDATA_MAX_LENGTH)
@@ -1690,7 +1947,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
             # update counters
             chunk._sent_count += 1
-            chunk._sent_time = time.time()
+            chunk._sent_time = time.monotonic()
 
             await self._send_chunk(chunk)
             if not self._t3_handle:
@@ -1703,6 +1960,13 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             and not self._reconfig_request
         ):
             streams = self._reconfig_queue[0:RECONFIG_MAX_STREAMS]
+
+            # Pending messages are sent before the streams are reset (W3C WebRTC
+            # section 6.2.4), so their TSNs precede the last assigned TSN.
+            pending = {channel.id for channel, _, _ in self._data_channel_queue}
+            if pending.intersection(streams):
+                return
+
             self._reconfig_queue = self._reconfig_queue[RECONFIG_MAX_STREAMS:]
             param = StreamResetOutgoingParam(
                 request_sequence=self._reconfig_request_seq,
@@ -1713,18 +1977,18 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             self._reconfig_request = param
             self._reconfig_request_seq = tsn_plus_one(self._reconfig_request_seq)
 
+            self._reconfig_timer_start()
             await self._send_reconfig_param(param)
 
     def _update_advanced_peer_ack_point(self) -> None:
         """
         Try to advance "Advanced.Peer.Ack.Point" according to RFC 3758.
         """
-        if uint32_gte(self._last_sacked_tsn, self._advanced_peer_ack_tsn):
+        if uint32_gt(self._last_sacked_tsn, self._advanced_peer_ack_tsn):
             self._advanced_peer_ack_tsn = self._last_sacked_tsn
-            self._forward_tsn_streams.clear()
-            self._forward_tsn_chunk = None
 
-        # Retain reserved TSNs until FORWARD TSN can advance past them.
+        # Abandoned chunks which are not sent yet are never sent, but their TSNs
+        # follow those of the sent chunks, so they are skipped the same way.
         while self._outbound_queue and self._outbound_queue[0]._abandoned:
             self._sent_queue.append(self._outbound_queue.popleft())
 
@@ -1739,13 +2003,28 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             chunk = self._sent_queue.popleft()
             self._advanced_peer_ack_tsn = chunk.tsn
             if not (chunk.flags & SCTP_DATA_UNORDERED):
-                self._forward_tsn_streams[chunk.stream_id] = chunk.stream_seq
+                self._forward_tsn_streams[chunk.stream_id] = (
+                    chunk.stream_seq,
+                    chunk.tsn,
+                )
 
+        # Stop reporting streams whose abandoned chunks the peer acknowledged.
+        self._forward_tsn_streams = {
+            stream_id: (stream_seq, tsn)
+            for stream_id, (stream_seq, tsn) in self._forward_tsn_streams.items()
+            if uint32_gt(tsn, self._last_sacked_tsn)
+        }
+
+        # Send a FORWARD TSN until the peer acknowledges it, as an earlier one
+        # may have been lost (RFC 3758 section 3.5 C3 and A5).
+        self._forward_tsn_chunk = None
         if uint32_gt(self._advanced_peer_ack_tsn, self._last_sacked_tsn):
-            # build FORWARD TSN
             self._forward_tsn_chunk = ForwardTsnChunk()
             self._forward_tsn_chunk.cumulative_tsn = self._advanced_peer_ack_tsn
-            self._forward_tsn_chunk.streams = list(self._forward_tsn_streams.items())
+            self._forward_tsn_chunk.streams = [
+                (stream_id, stream_seq)
+                for stream_id, (stream_seq, _) in self._forward_tsn_streams.items()
+            ]
 
     def _update_rto(self, R: float) -> None:
         """
@@ -1768,7 +2047,12 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         if channel.readyState not in ["closing", "closed"]:
             channel._setReadyState("closing")
 
-            if self._association_state == self.State.ESTABLISHED:
+            # A data channel without a stream identifier has not been announced
+            # to the peer yet, so it closes at once.
+            if (
+                self._association_state == self.State.ESTABLISHED
+                and channel.id is not None
+            ):
                 # queue a stream reset
                 self._reconfig_queue.append(channel.id)
                 if len(self._reconfig_queue) == 1:
@@ -1787,6 +2071,8 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                 channel._setReadyState("closed")
 
     def _data_channel_closed(self, stream_id: int) -> None:
+        self._data_channel_inbound_reset.discard(stream_id)
+        self._data_channel_outbound_reset.discard(stream_id)
         channel = self._data_channels.pop(stream_id)
         channel._setReadyState("closed")
 
@@ -1817,8 +2103,8 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             if protocol == WEBRTC_DCEP:
                 await self._send(stream_id, protocol, user_data)
             else:
-                if channel.maxPacketLifeTime:
-                    expiry = time.time() + (channel.maxPacketLifeTime / 1000)
+                if channel.maxPacketLifeTime is not None:
+                    expiry = time.monotonic() + (channel.maxPacketLifeTime / 1000)
                 else:
                     expiry = None
                 await self._send(
@@ -1830,6 +2116,9 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                     ordered=channel.ordered,
                 )
                 channel._addBufferedAmount(-len(user_data))
+
+        # A stream reset may have been waiting for these messages.
+        await self._transmit_reconfig()
 
     def _data_channel_add_negotiated(self, channel: RTCDataChannel) -> None:
         if channel.id in self._data_channels:
@@ -1882,8 +2171,11 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         if pp_id == WEBRTC_DCEP and len(data):
             msg_type = data[0]
             if msg_type == DATA_CHANNEL_OPEN and len(data) >= 12:
-                # we should not receive an open for an existing channel
-                assert stream_id not in self._data_channels
+                # A DATA_CHANNEL_OPEN on a used stream or which is not well formed
+                # is not acknowledged (RFC 8832 section 6).
+                if stream_id in self._data_channels:
+                    self.__log_debug("x DATA_CHANNEL_OPEN on used stream %d", stream_id)
+                    return
 
                 (
                     msg_type,
@@ -1893,12 +2185,19 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                     label_length,
                     protocol_length,
                 ) = unpack_from("!BBHLHH", data)
+                if 12 + label_length + protocol_length > len(data):
+                    self.__log_debug("x DATA_CHANNEL_OPEN has an invalid length")
+                    return
                 pos = 12
-                label = data[pos : pos + label_length].decode("utf8")
-                pos += label_length
-                protocol = data[pos : pos + protocol_length].decode("utf8")
+                try:
+                    label = data[pos : pos + label_length].decode("utf8")
+                    pos += label_length
+                    protocol = data[pos : pos + protocol_length].decode("utf8")
+                except UnicodeDecodeError:
+                    self.__log_debug("x DATA_CHANNEL_OPEN is not valid UTF-8")
+                    return
 
-                # check channel type
+                # Check the channel type.
                 maxPacketLifeTime = None
                 maxRetransmits = None
                 if (channel_type & 0x03) == 1:
@@ -1906,7 +2205,7 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                 elif (channel_type & 0x03) == 2:
                     maxPacketLifeTime = reliability
 
-                # register channel
+                # Register the channel.
                 parameters = RTCDataChannelParameters(
                     label=label,
                     ordered=(channel_type & 0x80) == 0,
@@ -1919,21 +2218,25 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                 channel._setReadyState("open")
                 self._data_channels[stream_id] = channel
 
-                # send ack
+                # Send the ACK.
                 self._data_channel_queue.append(
                     (channel, WEBRTC_DCEP, pack("!B", DATA_CHANNEL_ACK))
                 )
                 await self._data_channel_flush()
 
-                # emit channel
+                # Emit the channel.
                 self.emit("datachannel", channel)
-            elif msg_type == DATA_CHANNEL_ACK:
-                assert stream_id in self._data_channels
+            elif msg_type == DATA_CHANNEL_ACK and stream_id in self._data_channels:
                 channel = self._data_channels[stream_id]
-                channel._setReadyState("open")
+
+                # A closing data channel is not opened again (W3C WebRTC section 6.2.2).
+                if channel.readyState == "connecting":
+                    channel._setReadyState("open")
         elif pp_id == WEBRTC_STRING and stream_id in self._data_channels:
-            # emit message
-            self._data_channels[stream_id].emit("message", data.decode("utf8"))
+            # Decoding as UTF-8 replaces invalid sequences (W3C WebRTC section 6.2.8).
+            self._data_channels[stream_id].emit(
+                "message", data.decode("utf8", errors="replace")
+            )
         elif pp_id == WEBRTC_STRING_EMPTY and stream_id in self._data_channels:
             # emit message
             self._data_channels[stream_id].emit("message", "")
@@ -1943,6 +2246,15 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         elif pp_id == WEBRTC_BINARY_EMPTY and stream_id in self._data_channels:
             # emit message
             self._data_channels[stream_id].emit("message", b"")
+
+    def _data_channel_reset(self, stream_id: int) -> None:
+        # The data channel and its stream identifier are only released once the
+        # streams are reset in both directions (RFC 8831 section 6.7).
+        if (
+            stream_id in self._data_channel_inbound_reset
+            and stream_id in self._data_channel_outbound_reset
+        ):
+            self._data_channel_closed(stream_id)
 
     def _data_channel_send(
         self, channel: RTCDataChannel, data: Union[bytes, str]
