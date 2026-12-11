@@ -1638,6 +1638,11 @@ class RTCSctpTransport(AsyncIOEventEmitter):
 
         The packet carries the peer's verification tag unless another is given.
         """
+        # An INIT carries a verification tag of 0, including when it is sent
+        # again after the peer's tag is known (RFC 9260 section 8.5.1).
+        if isinstance(chunk, InitChunk):
+            verification_tag = 0
+
         self.__log_debug("> %s", chunk)
         await self.__transport._send_data(
             serialize_packet(

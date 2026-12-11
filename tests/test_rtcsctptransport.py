@@ -866,6 +866,34 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(server.state, "closed")
 
     @asynctest
+    async def test_connect_init_ack_lost(self) -> None:
+        """
+        Both endpoints send their INIT again when the INIT ACKs are lost.
+        """
+        # Each endpoint sends its INIT, then loses its INIT ACK.
+        loss_pattern = [False, True] + [False] * 30
+
+        async with client_and_server() as (client, server):
+            client._rto = 0.1
+            set_loss_pattern(client.transport.transport, loss_pattern)
+
+            server._rto = 0.1
+            set_loss_pattern(server.transport.transport, loss_pattern)
+
+            # connect
+            await server.start(client.getCapabilities(), client.port)
+            await client.start(server.getCapabilities(), server.port)
+
+            # check outcome
+            await wait_for_outcome(client, server)
+            self.assertEqual(
+                client._association_state, RTCSctpTransport.State.ESTABLISHED
+            )
+            self.assertEqual(
+                server._association_state, RTCSctpTransport.State.ESTABLISHED
+            )
+
+    @asynctest
     async def test_connect_one_side_initiates(self) -> None:
         for initiator in ["client", "server"]:
             async with client_and_server() as (client, server):
