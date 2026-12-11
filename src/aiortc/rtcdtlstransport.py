@@ -478,7 +478,8 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         Attempt to complete the DTLS handshake.
         """
         try:
-            while not self.encrypted:
+            # The handshake ends if the transport is stopped.
+            while not self.encrypted and self._state == State.CONNECTING:
                 try:
                     self._ssl.do_handshake()
                 except SSL.WantReadError:
@@ -491,8 +492,9 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
                 else:
                     self.encrypted = True
         except ConnectionError:
-            self.__log_debug("x DTLS handshake failed (connection error)")
-            self._set_state(State.FAILED)
+            if self._state == State.CONNECTING:
+                self.__log_debug("x DTLS handshake failed (connection error)")
+                self._set_state(State.FAILED)
             return
 
     def _validate_peer_identity(self, remoteParameters: RTCDtlsParameters) -> None:
@@ -596,7 +598,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         # Start the DTLS handshake.
         self._set_state(State.CONNECTING)
         await self._do_handshake()
-        if self._state == State.FAILED:
+        if self._state != State.CONNECTING:
             return
 
         # Validate the peer identity.
@@ -632,6 +634,10 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
             except ConnectionError:
                 pass
             self.__log_debug("- DTLS shutdown complete")
+
+            # During the handshake there is no task to close the transport.
+            if self._state == State.CONNECTING:
+                self._set_state(State.CLOSED)
 
     async def __run(self) -> None:
         try:
@@ -713,6 +719,10 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
                 return
         else:
             data = await self.transport._recv()
+
+        # The transport was stopped while it waited for the datagram.
+        if self._state == State.CLOSED:
+            return
 
         self.__rx_bytes += len(data)
         self.__rx_packets += 1
