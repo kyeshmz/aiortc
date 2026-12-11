@@ -5694,6 +5694,26 @@ a=rtpmap:8 PCMA/8000
         self.assertEqual(str(cm.exception), "RTCPeerConnection is closed")
 
     @asynctest
+    async def test_createOffer_with_remote_offer(self) -> None:
+        pc1 = RTCPeerConnection()
+        pc2 = RTCPeerConnection()
+
+        pc1.addTransceiver("audio")
+        await pc1.setLocalDescription(await pc1.createOffer())
+        await pc2.setRemoteDescription(pc1.localDescription)
+
+        # The remote offer has to be answered or rolled back first.
+        with self.assertRaises(InvalidStateError) as cm:
+            await pc2.createOffer()
+        self.assertEqual(
+            str(cm.exception),
+            'Cannot create offer in signaling state "have-remote-offer"',
+        )
+
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
     async def test_createOffer_without_media(self) -> None:
         pc1 = RTCPeerConnection()
         pc2 = RTCPeerConnection()
