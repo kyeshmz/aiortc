@@ -5678,6 +5678,14 @@ a=rtpmap:8 PCMA/8000
         )
 
     @asynctest
+    async def test_createDataChannel_closed(self) -> None:
+        pc = RTCPeerConnection()
+        await pc.close()
+        with self.assertRaises(InvalidStateError) as cm:
+            pc.createDataChannel("chat")
+        self.assertEqual(str(cm.exception), "RTCPeerConnection is closed")
+
+    @asynctest
     async def test_createOffer_closed(self) -> None:
         pc = RTCPeerConnection()
         await pc.close()
