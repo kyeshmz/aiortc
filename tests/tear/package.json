@@ -1,0 +1,11 @@
+{
+  "name": "aiortc-tear-models",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:tear": "tear test --runs 200"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.3.1"
+  }
+}
