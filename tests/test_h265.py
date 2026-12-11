@@ -1,4 +1,5 @@
 import fractions
+from io import BytesIO
 from unittest import TestCase
 
 import av
@@ -22,6 +23,8 @@ from aiortc.rtcrtpparameters import (
     RTCRtpCodecParameters,
 )
 from aiortc.sdp import SessionDescription
+from av.video.frame import PictureType
+from av.video.stream import VideoStream
 
 from .codecs import CodecTestCase
 
@@ -48,6 +51,15 @@ class H265NegotiationTest(TestCase):
                 {
                     "profile-compatibility-indicator": "40000000",
                     "interop-constraints": "B00000000000",
+                },
+                93,
+            ),
+            (
+                {
+                    "sprop-vps": "QAEMAf//",
+                    "sprop-sps": "QgE=",
+                    "sprop-pps": "RAE=",
+                    "sprop-sei": "TgE=",
                 },
                 93,
             ),
@@ -87,9 +99,6 @@ class H265NegotiationTest(TestCase):
             {"sprop-max-don-diff": "-1"},
             {"sprop-max-don-diff": "invalid"},
             {"sprop-depack-buf-nalus": "1"},
-            {"sprop-vps": "QAEMAf//"},
-            {"sprop-sps": "QgE="},
-            {"sprop-pps": "RAE="},
             {"recv-sub-layer-id": "0"},
             {"sprop-sub-layer-id": "0"},
             {"max-recv-level-id": "120"},
@@ -210,6 +219,16 @@ class H265PayloadTest(TestCase):
             H265Encoder._packetize([b"\x40\x01a", b"\x42\x03bc"]), [payload]
         )
 
+    def test_header_only_eos_and_eob(self) -> None:
+        for unit in (b"\x48\x01", b"\x4a\x01"):
+            with self.subTest(unit=unit):
+                self.assertEqual(h265_depayload(unit), b"\x00\x00\x00\x01" + unit)
+
+        payload = b"\x60\x01\x00\x02\x48\x01\x00\x02\x4a\x01"
+        self.assertEqual(
+            h265_depayload(payload), b"\x00\x00\x00\x01\x48\x01\x00\x00\x00\x01\x4a\x01"
+        )
+
     def test_fragmentation(self) -> None:
         start, data = H265PayloadDescriptor.parse(b"\x62\x03\x93abc")
         self.assertTrue(start.first_fragment)
@@ -243,6 +262,10 @@ class H265PayloadTest(TestCase):
             b"",
             b"\x40",
             b"\x40\x01",
+            b"\x48\x00",
+            b"\xca\x01",
+            b"\x60\x01",
+            b"\x62\x01",
             b"\xc0\x01a",
             b"\x40\x00a",
             b"\x41\x01a",
@@ -341,7 +364,7 @@ class H265Test(CodecTestCase):
         codec.height = 240
         codec.bit_rate = 1000000
         codec.pix_fmt = "yuv420p"
-        codec.time_base = fractions.Fraction(1, 30)
+        codec.time_base = fractions.Fraction(1, 90000)
         codec.framerate = fractions.Fraction(30)
         codec.thread_count = 1
         codec.options = {
@@ -352,8 +375,21 @@ class H265Test(CodecTestCase):
             ),
         }
         encoder.codec = codec
-        self.assertEqual(encoder.encode(self.create_video_frame(320, 240, 0)), ([], 0))
-        self.assertEqual(len(codec.encode(None)), 1)
+        time_base = fractions.Fraction(1, 9000)
+        frame = self.create_video_frame(320, 240, 466, time_base=time_base)
+        self.assertEqual(encoder.encode(frame), ([], 4660))
+
+        for pts in range(841, 5000, 375):
+            frame = self.create_video_frame(320, 240, pts, time_base=time_base)
+            payloads, timestamp = encoder.encode(frame)
+            if payloads:
+                break
+        self.assertTrue(payloads)
+        self.assertEqual(timestamp, 4660)
+        data = b"".join(map(h265_depayload, payloads))
+        frames = H265Decoder().decode(JitterFrame(data, timestamp))
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].pts, 4660)
 
     def test_decoder_junk(self) -> None:
         for data in (
@@ -428,6 +464,34 @@ class H265Test(CodecTestCase):
                 self.assertEqual(timestamps, expected_timestamps)
                 self.assertEqual(decoded_pts, expected_timestamps)
 
+    def test_encode_shared_frame(self) -> None:
+        time_base = fractions.Fraction(1, 9000)
+        frame = self.create_video_frame(320, 240, 466, time_base=time_base)
+        frame.pict_type = PictureType.P
+
+        for force_keyframe in (True, False):
+            with self.subTest(force_keyframe=force_keyframe):
+                encoder = H265Encoder()
+                decoder = H265Decoder()
+                payloads, timestamp = encoder.encode(
+                    self.create_video_frame(320, 240, 0)
+                )
+                data = b"".join(map(h265_depayload, payloads))
+                self.assertEqual(len(decoder.decode(JitterFrame(data, timestamp))), 1)
+
+                payloads, timestamp = encoder.encode(frame, force_keyframe)
+                self.assertTrue(payloads)
+                self.assertEqual(timestamp, 4660)
+                data = b"".join(map(h265_depayload, payloads))
+                frames = decoder.decode(JitterFrame(data, timestamp))
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(frames[0].key_frame, force_keyframe)
+                self.assertEqual(frames[0].pts, 4660)
+
+                self.assertEqual(frame.pts, 466)
+                self.assertEqual(frame.time_base, time_base)
+                self.assertEqual(frame.pict_type, PictureType.P)
+
     def test_keyframes_bitrate_and_resolution(self) -> None:
         encoder = H265Encoder()
         decoder = H265Decoder()
@@ -482,6 +546,65 @@ class H265Test(CodecTestCase):
         self.assertEqual(timestamp, 90)
         with self.assertRaises(ValueError):
             encoder.pack(self.create_packet(b"not Annex B", 0))
+
+    def test_pack_header_only_eos_and_eob(self) -> None:
+        encoder = H265Encoder()
+        eos = b"\x00\x00\x01\x48\x01"
+        eob = b"\x00\x00\x01\x4a\x01"
+        self.assertEqual(encoder.pack(self.create_packet(eos, 1)), ([eos[3:]], 90))
+        self.assertEqual(
+            encoder.pack(self.create_packet(eos + eob, 2)),
+            ([b"\x60\x01\x00\x02\x48\x01\x00\x02\x4a\x01"], 180),
+        )
+        with self.assertRaises(ValueError):
+            encoder.pack(self.create_packet(b"\x00\x00\x01\x40\x01", 0))
+
+    def test_pack_shared_demuxed_packet(self) -> None:
+        for format in ("mp4", "mpegts"):
+            with self.subTest(format=format):
+                buffer = BytesIO()
+                with av.open(buffer, "w", format=format) as container:
+                    stream = self.ensureIsInstance(
+                        container.add_stream("libx265", rate=30), VideoStream
+                    )
+                    stream.width = 320
+                    stream.height = 240
+                    stream.pix_fmt = "yuv420p"
+                    stream.codec_context.thread_count = 1
+                    stream.codec_context.options = {
+                        "preset": "ultrafast",
+                        "tune": "zerolatency",
+                        "x265-params": (
+                            "pools=none:frame-threads=1:wpp=0:bframes=0:log-level=error"
+                        ),
+                    }
+                    frame = self.create_video_frame(320, 240, 9000)
+                    for packet in stream.encode(frame):
+                        container.mux(packet)
+                    for packet in stream.encode(None):
+                        container.mux(packet)
+
+                buffer.seek(0)
+                with av.open(buffer, "r", format=format) as container:
+                    packet = next(container.demux(video=0))
+                    data, pts, time_base = bytes(packet), packet.pts, packet.time_base
+                    stream = packet.stream
+                    first = H265Encoder().pack(packet)
+                    second = H265Encoder().pack(packet)
+                    self.assertEqual(first, second)
+                    self.assertEqual(bytes(packet), data)
+                    self.assertEqual(packet.pts, pts)
+                    self.assertEqual(packet.time_base, time_base)
+                    self.assertIs(packet.stream, stream)
+
+                payloads, timestamp = second
+                self.assertEqual(timestamp, 9000)
+                data = b"".join(map(h265_depayload, payloads))
+                units = H265Encoder._split_bitstream(data)
+                self.assertTrue({32, 33, 34}.issubset(unit[0] >> 1 for unit in units))
+                frames = H265Decoder().decode(JitterFrame(data, timestamp))
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(frames[0].pts, 9000)
 
     def test_rgb24_roundtrip(self) -> None:
         encoder = H265Encoder()
@@ -540,6 +663,30 @@ class H265Test(CodecTestCase):
                 self.assertRaises(ValueError),
             ):
                 H265Encoder().encode(self.create_video_frame(width, height, 0))
+
+    def test_level_limits_use_coded_dimensions(self) -> None:
+        for level, width, height, accepted_width, accepted_height in (
+            (63, 650, 370, 648, 372),
+            (93, 1360, 722, 1360, 720),
+        ):
+            with self.subTest(level=level):
+                encoder = H265Encoder(level_id=level)
+                with self.assertRaisesRegex(
+                    ValueError, "Frame dimensions exceed the negotiated HEVC level"
+                ):
+                    encoder.encode(self.create_video_frame(width, height, 0))
+                self.assertIsNone(encoder.codec)
+
+                payloads, timestamp = encoder.encode(
+                    self.create_video_frame(accepted_width, accepted_height, 0)
+                )
+                data = b"".join(map(h265_depayload, payloads))
+                frames = H265Decoder().decode(JitterFrame(data, timestamp))
+                self.assertEqual(len(frames), 1)
+                frame = self.ensureIsInstance(frames[0], av.VideoFrame)
+                self.assertEqual(
+                    (frame.width, frame.height), (accepted_width, accepted_height)
+                )
 
     def test_signaled_profile_tier_and_level(self) -> None:
         for level, width, height in (

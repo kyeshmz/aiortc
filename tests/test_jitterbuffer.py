@@ -6,8 +6,12 @@ from aiortc.rtp import RtpPacket
 
 
 class DepayloadedRtpPacket(RtpPacket):
-    def __init__(self, sequence_number: int, timestamp: int, data: bytes) -> None:
-        super().__init__(sequence_number=sequence_number, timestamp=timestamp)
+    def __init__(
+        self, sequence_number: int, timestamp: int, data: bytes, *, marker: int = 0
+    ) -> None:
+        super().__init__(
+            sequence_number=sequence_number, timestamp=timestamp, marker=marker
+        )
         self._data: bytes = data
 
 
@@ -338,7 +342,8 @@ class JitterBufferTest(TestCase):
         pli_flag, frame = jbuffer.add(packet)
         self.assertIsNone(frame)
 
-        packet = RtpPacket(sequence_number=3, timestamp=1237)
+        # An audio marker must not complete the fourth prefetched frame.
+        packet = RtpPacket(sequence_number=3, timestamp=1237, marker=1)
         packet._data = b"0003"  # type: ignore
         pli_flag, frame = jbuffer.add(packet)
         self.assertIsNone(frame)
@@ -384,6 +389,48 @@ class JitterBufferTest(TestCase):
         self.assertIsNotNone(frame)
         self.assertEqual(frame.data, b"000000010002")
         self.assertEqual(frame.timestamp, 1234)
+
+    def test_remove_video_frame_marker(self) -> None:
+        jbuffer = JitterBuffer(capacity=1, is_video=True)
+
+        packet = DepayloadedRtpPacket(0, 1234, b"frame", marker=1)
+        pli_flag, frame = jbuffer.add(packet)
+        self.assertFalse(pli_flag)
+        self.assertIsNotNone(frame)
+        self.assertEqual((frame.data, frame.timestamp), (b"frame", 1234))
+        self.assertEqual(jbuffer._origin, 1)
+        self.assertPackets(jbuffer, [None])
+
+    def test_remove_video_frames_after_retransmission(self) -> None:
+        jbuffer = JitterBuffer(capacity=4, is_video=True)
+
+        # The marker and the following frame arrive with a gap across sequence wrap.
+        for packet in (
+            DepayloadedRtpPacket(65534, 1234, b"start"),
+            DepayloadedRtpPacket(0, 1234, b"end", marker=1),
+            DepayloadedRtpPacket(1, 1235, b"next", marker=1),
+        ):
+            self.assertEqual(jbuffer.add_frames(packet), (False, []))
+
+        packet = DepayloadedRtpPacket(65535, 1234, b"middle")
+        pli_flag, frames = jbuffer.add_frames(packet, retransmitted=True)
+        self.assertFalse(pli_flag)
+        self.assertEqual(
+            [(frame.data, frame.timestamp) for frame in frames],
+            [(b"startmiddleend", 1234), (b"next", 1235)],
+        )
+        self.assertEqual(jbuffer._origin, 2)
+        self.assertPackets(jbuffer, [None, None, None, None])
+
+    def test_add_stale_retransmission(self) -> None:
+        jbuffer = JitterBuffer(capacity=4, is_video=True)
+        packet = DepayloadedRtpPacket(2000, 1234, b"current")
+        self.assertEqual(jbuffer.add(packet), (False, None))
+
+        packet = DepayloadedRtpPacket(1900, 1233, b"old", marker=1)
+        self.assertEqual(jbuffer.add(packet, retransmitted=True), (False, None))
+        self.assertEqual(jbuffer._origin, 2000)
+        self.assertPackets(jbuffer, [2000, None, None, None])
 
     def test_pli_flag(self) -> None:
         """

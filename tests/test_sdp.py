@@ -23,6 +23,21 @@ from .utils import lf2crlf
 class SdpTest(TestCase):
     maxDiff = None
 
+    def test_fmtp_whitespace(self) -> None:
+        description = SessionDescription.parse(
+            "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 35 36\r\n"
+            "a=rtpmap:35 H265/90000\r\n"
+            "a=fmtp:35 profile-id=1; level-id=60;\ttx-mode=SRST \r\n"
+            "a=rtpmap:36 rtx/90000\r\n"
+            "a=fmtp:36 rtx-time=200; apt=35\r\n"
+        )
+        hevc, rtx = description.media[0].rtp.codecs
+        self.assertEqual(
+            hevc.parameters, {"profile-id": "1", "level-id": "60", "tx-mode": "SRST"}
+        )
+        self.assertEqual(rtx.parameters, {"rtx-time": "200", "apt": 35})
+
     def test_direction_inheritance_and_media_override(self) -> None:
         for direction, expected in (
             (None, [None, "recvonly", "sendrecv", None]),

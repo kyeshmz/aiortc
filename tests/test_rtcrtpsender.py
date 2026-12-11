@@ -15,7 +15,7 @@ from aiortc.rtcrtpparameters import (
     RTCRtpHeaderExtensionCapability,
     RTCRtpSendParameters,
 )
-from aiortc.rtcrtpsender import RTCRtpSender
+from aiortc.rtcrtpsender import RTCEncodedFrame, RTCRtpSender
 from aiortc.rtp import (
     RTCP_PSFB_APP,
     RTCP_PSFB_FIR,
@@ -57,6 +57,122 @@ class BuggyStreamTrack(MediaStreamTrack):
 
 
 class RTCRtpSenderTest(TestCase):
+    @asynctest
+    async def test_send_replaces_codec_and_rtx_after_start(self) -> None:
+        hevc_codec = RTCRtpCodecParameters(
+            mimeType="video/H265", clockRate=90000, payloadType=103
+        )
+        hevc_rtx = RTCRtpCodecParameters(
+            mimeType="video/rtx",
+            clockRate=90000,
+            payloadType=104,
+            parameters={"apt": 103},
+        )
+        requested_codecs: asyncio.Queue[RTCRtpCodecParameters] = asyncio.Queue()
+        encoded_frames: asyncio.Queue[RTCEncodedFrame] = asyncio.Queue()
+        packets: asyncio.Queue[RtpPacket] = asyncio.Queue()
+
+        async def encode(codec: RTCRtpCodecParameters) -> RTCEncodedFrame:
+            requested_codecs.put_nowait(codec)
+            return await encoded_frames.get()
+
+        async def capture(data: bytes) -> None:
+            if not is_rtcp(data):
+                packets.put_nowait(RtpPacket.parse(data))
+
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            sender = RTCRtpSender(VideoStreamTrack(), local_transport)
+            with (
+                patch.object(sender, "_next_encoded_frame", new=encode),
+                patch.object(local_transport, "_send_rtp", new=capture),
+            ):
+                try:
+                    await sender.send(RTCRtpSendParameters(codecs=[H264_CODEC]))
+                    self.assertEqual(
+                        await asyncio.wait_for(requested_codecs.get(), 1), H264_CODEC
+                    )
+                    encoded_frames.put_nowait(RTCEncodedFrame([b"h264"], 9000, None))
+                    provisional_packet = await asyncio.wait_for(packets.get(), 1)
+                    self.assertEqual(provisional_packet.payload_type, 98)
+
+                    # Complete an old frame only after a new codec is selected.
+                    self.assertEqual(
+                        await asyncio.wait_for(requested_codecs.get(), 1), H264_CODEC
+                    )
+                    await sender.send(
+                        RTCRtpSendParameters(codecs=[hevc_rtx, hevc_codec])
+                    )
+                    await sender._retransmit(provisional_packet.sequence_number)
+                    self.assertTrue(packets.empty())
+                    encoded_frames.put_nowait(RTCEncodedFrame([b"stale"], 12000, None))
+                    self.assertEqual(
+                        await asyncio.wait_for(requested_codecs.get(), 1), hevc_codec
+                    )
+                    self.assertTrue(packets.empty())
+
+                    # The new encoder can start with a timestamp of zero.
+                    encoded_frames.put_nowait(RTCEncodedFrame([b"hevc"], 0, None))
+                    final_packet = await asyncio.wait_for(packets.get(), 1)
+                    self.assertEqual(final_packet.payload_type, 103)
+                    self.assertEqual(final_packet.payload, b"hevc")
+                    self.assertEqual(final_packet.ssrc, provisional_packet.ssrc)
+                    self.assertEqual(
+                        final_packet.sequence_number,
+                        (provisional_packet.sequence_number + 1) % 65536,
+                    )
+                    timestamp_step = (
+                        final_packet.timestamp - provisional_packet.timestamp
+                    ) % (2**32)
+                    self.assertGreater(timestamp_step, 0)
+                    self.assertLess(timestamp_step, 2**31)
+
+                    await sender._retransmit(final_packet.sequence_number)
+                    retransmission = await asyncio.wait_for(packets.get(), 1)
+                    self.assertEqual(retransmission.payload_type, 104)
+                    self.assertEqual(
+                        retransmission.payload,
+                        pack("!H", final_packet.sequence_number) + b"hevc",
+                    )
+                finally:
+                    await sender.stop()
+                await sender.send(RTCRtpSendParameters(codecs=[hevc_codec]))
+                self.assertEqual(local_transport._rtp_router.senders, {})
+
+    @asynctest
+    async def test_send_drops_unsent_fragments_during_codec_switch(self) -> None:
+        packets: list[RtpPacket] = []
+        switched = asyncio.Event()
+        next_frame: asyncio.Future[RTCEncodedFrame] = (
+            asyncio.get_running_loop().create_future()
+        )
+
+        async def encode(codec: RTCRtpCodecParameters) -> RTCEncodedFrame:
+            if codec == H264_CODEC:
+                return RTCEncodedFrame([b"first", b"unsent"], 0, None)
+            switched.set()
+            return await next_frame
+
+        async def capture(data: bytes) -> None:
+            if not is_rtcp(data):
+                packet = RtpPacket.parse(data)
+                packets.append(packet)
+                if packet.payload == b"first":
+                    await sender.send(RTCRtpSendParameters(codecs=[VP8_CODEC]))
+
+        async with dummy_dtls_transport_pair() as (local_transport, _):
+            sender = RTCRtpSender(VideoStreamTrack(), local_transport)
+            with (
+                patch.object(sender, "_next_encoded_frame", new=encode),
+                patch.object(local_transport, "_send_rtp", new=capture),
+            ):
+                try:
+                    await sender.send(RTCRtpSendParameters(codecs=[H264_CODEC]))
+                    await asyncio.wait_for(switched.wait(), timeout=1)
+                    self.assertEqual([packet.payload for packet in packets], [b"first"])
+                    self.assertEqual(packets[0].marker, 0)
+                finally:
+                    await sender.stop()
+
     @asynctest
     async def test_sender_report_without_cname(self) -> None:
         queue: asyncio.Queue[bytes] = asyncio.Queue()
